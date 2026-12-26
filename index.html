@@ -741,6 +741,10 @@ body:not(.v-create) .create-only{display:none!important}
 .acct-big{display:flex;align-items:center;gap:12px;font-family:var(--f-display);font-size:24px;font-weight:800}
 .acct-big .av{font-size:44px}
 .tip{font-size:13px;color:var(--muted);line-height:1.5}
+.vdlg{width:min(440px,100%)}
+.vdlg h2{font-size:20px;line-height:1.25}
+.vdlg-actions{gap:8px}
+#vdlgInput{font-size:17px}
 @media (max-width:900px){
   .stuff,.proj-page{grid-template-columns:minmax(0,1fr)}
   .page-view{overflow:visible}
@@ -959,6 +963,16 @@ body:not(.v-create) .create-only{display:none!important}
       <div class="set-actions"><button class="btn run" type="submit">✓ Save settings</button></div>
     </form>
   </div>
+</div>
+
+<div class="modal" id="vdlg" hidden>
+  <form class="lib vdlg" id="vdlgForm" role="dialog" aria-modal="true" aria-labelledby="vdlgMsg">
+    <div class="lib-head"><h2 id="vdlgMsg">New variable name:</h2></div>
+    <div class="set-body">
+      <input id="vdlgInput" maxlength="40" autocomplete="off" aria-labelledby="vdlgMsg">
+      <div class="set-actions vdlg-actions"><button type="button" class="mini" id="vdlgCancel">Cancel</button><button type="button" class="btn run" id="vdlgOk">OK</button></div>
+    </div>
+  </form>
 </div>
 
 <div class="modal" id="account" hidden>
@@ -1742,6 +1756,34 @@ if(hasBlockly){
   };
   const toolbox = buildToolbox(false);
 
+  // Claude pages block the browser's own prompt/alert/confirm boxes, so Blockly's
+  // "Create variable", "Rename" and "Delete" use this in-page box instead.
+  const vd = {cb:null, kind:null};
+  const vdMsg = m => m === Blockly.Msg.NEW_VARIABLE_TITLE ? "🧮 What should your new variable be called?" : m;
+  function openVDialog(kind, message, def, cb){
+    vd.cb = cb; vd.kind = kind;
+    $("#vdlgMsg").textContent = vdMsg(String(message || ""));
+    const inp = $("#vdlgInput"); inp.hidden = kind !== "prompt"; inp.value = def || "";
+    $("#vdlgCancel").hidden = kind === "alert";
+    $("#vdlgOk").textContent = kind === "confirm" ? "Yes" : "OK";
+    $("#vdlg").hidden = false;
+    setTimeout(() => { if(kind === "prompt"){ inp.focus(); inp.select(); } else $("#vdlgOk").focus(); }, 0);
+  }
+  function closeVDialog(ok){
+    const cb = vd.cb, kind = vd.kind; vd.cb = null; $("#vdlg").hidden = true;
+    if(!cb) return;
+    if(kind === "prompt") cb(ok ? $("#vdlgInput").value : null);
+    else if(kind === "confirm") cb(!!ok);
+    else cb();
+  }
+  $("#vdlgForm").addEventListener("submit", e => e.preventDefault());
+  $("#vdlgOk").onclick = () => closeVDialog(true);
+  $("#vdlgInput").addEventListener("keydown", e => { if(e.key === "Enter"){ e.preventDefault(); closeVDialog(true); } });
+  $("#vdlgCancel").onclick = () => closeVDialog(false);
+  $("#vdlg").addEventListener("keydown", e => { if(e.key === "Escape"){ e.stopPropagation(); closeVDialog(false); } });
+  Blockly.dialog.setPrompt((message, def, cb) => openVDialog("prompt", message, def, cb));
+  Blockly.dialog.setAlert((message, cb) => openVDialog("alert", message, "", cb || (() => {})));
+  Blockly.dialog.setConfirm((message, cb) => openVDialog("confirm", message, "", cb));
   Blockly.Theme.defineTheme("sproutLight",{name:"sproutLight",base:Blockly.Themes.Classic,
     fontStyle:{family:"Nunito, sans-serif",weight:"700",size:12},
     componentStyles:{workspaceBackgroundColour:"#fbfdff",toolboxBackgroundColour:"#fff4ea",toolboxForegroundColour:"#1f2a22",flyoutBackgroundColour:"#ffe8d6",flyoutForegroundColour:"#1f2a22",flyoutOpacity:.96,scrollbarColour:"#f3b98f",insertionMarkerColour:"#000",insertionMarkerOpacity:.3}});
