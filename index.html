@@ -7,6 +7,7 @@
 </head>
 <body>
 <title>Code Sprout</title>
+<meta name="claude:search" content="A kid-friendly coding studio where you build animations and games by snapping blocks or typing Python or JavaScript, all showing the same code. Bright, colourful stage with sprites, backdrops, sounds, a paint editor and a sprite library, plus accounts, folders, sharing and an AI buddy that gives hints. Similar to block-based coding sites for kids.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Nunito:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -745,6 +746,11 @@ body:not(.v-create) .create-only{display:none!important}
 .vdlg h2{font-size:20px;line-height:1.25}
 .vdlg-actions{gap:8px}
 #vdlgInput{font-size:17px}
+.code-status{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 12px;border-top:3px solid var(--line);font-weight:800;font-size:13px;background:color-mix(in srgb,var(--c-teal) 12%,var(--panel))}
+.code-status span{flex:1;min-width:0}
+.code-status.busy{background:var(--panel-2);color:var(--muted)}
+.code-status.err{background:var(--err-soft);color:var(--err);border-top-color:var(--err)}
+.code-status.warn{background:color-mix(in srgb,var(--c-yellow) 20%,var(--panel))}
 @media (max-width:900px){
   .stuff,.proj-page{grid-template-columns:minmax(0,1fr)}
   .page-view{overflow:visible}
@@ -799,6 +805,7 @@ body:not(.v-create) .create-only{display:none!important}
       <div class="pane" id="pane-blocks"><div id="blocklyDiv"></div></div>
       <div class="pane" id="pane-python" hidden></div>
       <div class="pane" id="pane-js" hidden></div>
+      <div class="code-status ok" id="codeStatus" hidden role="status"><span id="codeStatusMsg"></span><button class="mini" id="codeDiscard" hidden>↩ Undo my typing</button></div>
       <div class="peek" id="peek" hidden>
         <div class="peek-head">
           <strong id="peekTitle">Blocks as code</strong>
@@ -849,7 +856,6 @@ body:not(.v-create) .create-only{display:none!important}
         <div class="out-head">Output <span class="status" id="status">Ready when you are!</span><button class="mini" id="clearBtn">Clear</button></div>
         <div class="out-body">
           <pre id="output"></pre>
-          <div id="turtle" hidden></div>
         </div>
         <form class="ask-row" id="askRow" hidden>
           <input id="askInput" autocomplete="off" placeholder="Type your answer and press Enter">
@@ -1049,8 +1055,6 @@ body:not(.v-create) .create-only{display:none!important}
 <script src="https://unpkg.com/blockly@10.4.3/javascript_compressed.js"></script>
 <script src="https://unpkg.com/blockly@10.4.3/python_compressed.js"></script>
 <script src="https://unpkg.com/blockly@10.4.3/msg/en.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/skulpt@1.2.0/dist/skulpt.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/skulpt@1.2.0/dist/skulpt-stdlib.js"></script>
 <script>
 (function(){
 "use strict";
@@ -1059,6 +1063,954 @@ const store = {
   get(k){ try{ return localStorage.getItem("sprout."+k); }catch(e){ return null; } },
   set(k,v){ try{ localStorage.setItem("sprout."+k,v); return true; }catch(e){ return false; } }
 };
+
+/* =====================================================================
+   CODE SYNC: one shared program, shown as Blocks, Python or JavaScript.
+   print(blocksJson, lang)  -> text
+   parse(text, lang)        -> blocksJson   (or throws {line, msg})
+   Both directions use the same command table, so they stay in step.
+   ===================================================================== */
+const CodeSync = (function(){
+  "use strict";
+  // kind: num | text | bool | drop | field ; maps for dropdowns are filled in by configure()
+  const N = k => ({k, kind:"num"}), T = k => ({k, kind:"text"}), B = k => ({k, kind:"bool"}),
+        D = (k, map) => ({k, kind:"drop", map}), F = k => ({k, kind:"field"});
+  const HATS = [
+    {type:"ev_run",        py:"when_run",              js:"whenRun",            args:[]},
+    {type:"ev_click",      py:"when_clicked",          js:"whenClicked",        args:[], sprite:true},
+    {type:"ev_stageclick", py:"when_backdrop_clicked", js:"whenBackdropClicked",args:[], stage:true},
+    {type:"ev_key",        py:"when_key",              js:"whenKey",            args:[D("KEY","keys")]},
+    {type:"ev_msg",        py:"when_message",          js:"whenMessage",        args:[F("MSG")]}
+  ];
+  // st: true = works on the Backdrop too
+  const CMDS = [
+    {type:"ev_send",     py:"send_message",  js:"sendMessage",  args:[F("MSG")], st:true},
+    {type:"mo_move",     py:"move",          js:"move",         args:[N("N")]},
+    {type:"mo_turn_r",   py:"turn",          js:"turn",         args:[N("N")]},
+    {type:"mo_turn_l",   py:"turn_left",     js:"turnLeft",     args:[N("N")]},
+    {type:"mo_goto",     py:"go_to",         js:"goTo",         args:[N("X"),N("Y")]},
+    {type:"mo_random",   py:"go_to_random",  js:"goToRandom",   args:[]},
+    {type:"mo_glide",    py:"glide",         js:"glide",        args:[N("S"),N("X"),N("Y")], aw:true},
+    {type:"mo_point",    py:"point",         js:"point",        args:[N("D")]},
+    {type:"mo_cx",       py:"change_x",      js:"changeX",      args:[N("N")]},
+    {type:"mo_cy",       py:"change_y",      js:"changeY",      args:[N("N")]},
+    {type:"mo_sx",       py:"set_x",         js:"setX",         args:[N("N")]},
+    {type:"mo_sy",       py:"set_y",         js:"setY",         args:[N("N")]},
+    {type:"mo_bounce",   py:"bounce",        js:"bounce",       args:[]},
+    {type:"mo_rot",      py:"rotation_style",js:"rotationStyle",args:[D("ROT","rot")]},
+    {type:"lo_costume",  py:"costume",       js:"costume",      args:[N("N")]},
+    {type:"lo_next",     py:"next_costume",  js:"nextCostume",  args:[]},
+    {type:"lo_csize",    py:"change_size",   js:"changeSize",   args:[N("N")]},
+    {type:"lo_ssize",    py:"set_size",      js:"setSize",      args:[N("N")]},
+    {type:"lo_color",    py:"change_color",  js:"changeColor",  args:[N("N")], st:true},
+    {type:"lo_ghost",    py:"set_ghost",     js:"setGhost",     args:[N("N")]},
+    {type:"lo_clear",    py:"clear_effects", js:"clearEffects", args:[], st:true},
+    {type:"lo_show",     py:"show",          js:"show",         args:[]},
+    {type:"lo_hide",     py:"hide",          js:"hide",         args:[]},
+    {type:"lo_front",    py:"go_to_front",   js:"goToFront",    args:[]},
+    {type:"lo_bd",       py:"backdrop",      js:"backdrop",     args:[D("BD","bd")], st:true},
+    {type:"lo_nextbd",   py:"next_backdrop", js:"nextBackdrop", args:[], st:true},
+    {type:"so_play",     py:"play_sound",    js:"playSound",    args:[D("SND","snd")], st:true},
+    {type:"so_playwait", py:"play_sound_until_done", js:"playSoundUntilDone", args:[D("SND","snd")], aw:true, st:true},
+    {type:"ct_wait",     py:"wait",          js:"wait",         args:[N("S")], aw:true, st:true},
+    {type:"ct_stop",     py:"stop_all",      js:"stopAll",      args:[], st:true},
+    {type:"se_rtimer",   py:"reset_timer",   js:"resetTimer",   args:[], st:true},
+    {type:"pe_down",     py:"pen_down",      js:"penDown",      args:[]},
+    {type:"pe_up",       py:"pen_up",        js:"penUp",        args:[]},
+    {type:"pe_color",    py:"pen_color",     js:"penColor",     args:[D("COL","pen")]},
+    {type:"pe_size",     py:"pen_size",      js:"penSize",      args:[N("N")]},
+    {type:"pe_stamp",    py:"stamp",         js:"stamp",        args:[]},
+    {type:"pe_clear",    py:"erase_all",     js:"eraseAll",     args:[], st:true},
+    {type:"text_print",  py:"print",         js:"print",        args:[T("TEXT")], st:true}
+  ];
+  const VALS = [
+    {type:"mo_x",     py:"get_x",         js:"getX",         args:[]},
+    {type:"mo_y",     py:"get_y",         js:"getY",         args:[]},
+    {type:"mo_dir",   py:"get_direction", js:"getDirection", args:[]},
+    {type:"lo_size",  py:"get_size",      js:"getSize",      args:[]},
+    {type:"se_touch", py:"touching",      js:"touching",     args:[D("TGT","touch")], bool:true},
+    {type:"se_key",   py:"key_pressed",   js:"keyPressed",   args:[D("KEY","keys")], bool:true, st:true},
+    {type:"se_mx",    py:"mouse_x",       js:"mouseX",       args:[], st:true},
+    {type:"se_my",    py:"mouse_y",       js:"mouseY",       args:[], st:true},
+    {type:"se_timer", py:"timer",         js:"timer",        args:[], st:true}
+  ];
+  const byType = {}; [...HATS, ...CMDS, ...VALS].forEach(c => byType[c.type] = c);
+  const byName = {py:{}, js:{}};
+  [...CMDS, ...VALS].forEach(c => { byName.py[c.py] = c; byName.js[c.js] = c; });
+  const hatByName = {py:{}, js:{}}; HATS.forEach(h => { hatByName.py[h.py] = h; hatByName.js[h.js] = h; });
+  // dropdown maps: text <-> field value
+  let MAPS = {
+    keys: null, snd: null, touch: null,
+    rot: [["left-right","lr"],["all around","all"],["don't rotate","none"]],
+    pen: [["green","#2b9348"],["red","#e63946"],["blue","#3a86ff"],["purple","#9b5de5"],["orange","#fb8500"],["yellow","#ffd60a"],["black","#222222"],["white","#ffffff"],["rainbow","rainbow"]],
+    bd: []
+  };
+  function configure(o){ if(o.backdrops) MAPS.bd = o.backdrops; if(o.keys) MAPS.keys = o.keys; if(o.sounds) MAPS.snd = o.sounds; }
+  const PYKW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield print input len str int float round range math random".split(" "));
+  const JSKW = new Set("break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof let new null return super switch this throw true try typeof var void while with yield await async print ask random Math String Number".split(" "));
+  const ALLNAMES = new Set([...CMDS, ...VALS, ...HATS].flatMap(c => [c.py, c.js]).concat(["wait_until","waitUntil","say","sprite"]));
+  function safeName(n, lang){
+    let s = String(n).replace(/[^A-Za-z0-9_]/g, "_"); if(!s || /^\d/.test(s)) s = "_" + s;
+    if((lang === "py" ? PYKW : JSKW).has(s) || ALLNAMES.has(s)) s = s + "_";
+    return s;
+  }
+  function err(line, msg){ const e = new Error(msg); e.line = line || 0; e.kidMsg = msg; throw e; }
+
+  /* ---------------- PRINTER: blocks -> text ---------------- */
+  function print(json, lang, opts){
+    opts = opts || {};
+    const py = lang === "py";
+    const vars = {}; ((json && json.variables) || []).forEach(v => vars[v.id] = v.name);
+    const tops = ((json && json.blocks && json.blocks.blocks) || []).slice()
+      .sort((a, b) => (a.y || 0) - (b.y || 0) || (a.x || 0) - (b.x || 0));
+    const used = {random:false, math:false};
+    const unsupported = new Set();
+    const paramIds = new Set();
+    tops.forEach(t => { if(t.type.indexOf("procedures_def") === 0) ((t.extraState && t.extraState.params) || []).forEach(p => paramIds.add(p.id)); });
+    const vname = id => safeName(vars[id] || "x", lang);
+    const IND = py ? "    " : "  ";
+    const inp = (b, k) => b && b.inputs && b.inputs[k] ? (b.inputs[k].block || b.inputs[k].shadow || null) : null;
+    const fld = (b, k) => b && b.fields ? b.fields[k] : undefined;
+    function strLit(s){ return JSON.stringify(String(s)); }
+    function numLit(n){ const v = Number(n); return isFinite(v) ? String(v) : "0"; }
+    function dropText(arg, v){
+      const m = MAPS[arg.map];
+      if(m){ const f = m.find(p => p[1] === v); if(f) return strLit(f[0]); }
+      return strLit(v == null ? "" : v);
+    }
+    // precedence: 1 or, 2 and, 3 not, 4 compare, 5 + -, 6 * / %, 7 unary, 8 **, 9 atom
+    function ex(b, fallback){
+      if(!b) return [fallback || "0", 9];
+      const t = b.type;
+      if(t === "math_number"){ const s = numLit(fld(b, "NUM")); return [s, s.startsWith("-") ? 7 : 9]; }
+      if(t === "text") return [strLit(fld(b, "TEXT") || ""), 9];
+      if(t === "logic_boolean") return [fld(b, "BOOL") === "TRUE" ? (py ? "True" : "true") : (py ? "False" : "false"), 9];
+      if(t === "variables_get") return [vname((fld(b, "VAR") || {}).id), 9];
+      if(t === "math_arithmetic"){
+        const op = {ADD:"+", MINUS:"-", MULTIPLY:"*", DIVIDE:"/", POWER:"**"}[fld(b, "OP")] || "+";
+        const p = op === "**" ? 8 : (op === "+" || op === "-") ? 5 : 6;
+        return [bin(inp(b, "A"), inp(b, "B"), op, p), p];
+      }
+      if(t === "math_modulo") return [bin(inp(b, "DIVIDEND"), inp(b, "DIVISOR"), "%", 6), 6];
+      if(t === "logic_compare"){
+        const op = {EQ:py?"==":"===", NEQ:py?"!=":"!==", LT:"<", LTE:"<=", GT:">", GTE:">="}[fld(b, "OP")] || "==";
+        return [bin(inp(b, "A"), inp(b, "B"), op, 4), 4];
+      }
+      if(t === "logic_operation"){
+        const and = fld(b, "OP") !== "OR";
+        const op = py ? (and ? "and" : "or") : (and ? "&&" : "||"), p = and ? 2 : 1;
+        return [bin(inp(b, "A"), inp(b, "B"), op, p, py ? "False" : "false"), p];
+      }
+      if(t === "logic_negate"){ const [s, p] = ex(inp(b, "BOOL"), py ? "False" : "false"); return [(py ? "not " : "!") + (p < (py ? 3 : 7) ? "(" + s + ")" : s), py ? 3 : 7]; }
+      if(t === "math_random_int"){ if(py) used.random = true; return [(py ? "random.randint(" : "random(") + ex(inp(b, "FROM"))[0] + ", " + ex(inp(b, "TO"))[0] + ")", 9]; }
+      if(t === "math_round"){
+        const op = fld(b, "OP"); const a = ex(inp(b, "NUM"))[0];
+        if(op === "ROUND") return [(py ? "round(" : "Math.round(") + a + ")", 9];
+        if(py) used.math = true;
+        return [(py ? (op === "ROUNDUP" ? "math.ceil(" : "math.floor(") : (op === "ROUNDUP" ? "Math.ceil(" : "Math.floor(")) + a + ")", 9];
+      }
+      if(t === "text_join"){
+        const n = (b.extraState && b.extraState.itemCount) || 0, items = [];
+        for(let i = 0; i < n; i++){ const c = inp(b, "ADD" + i); if(!c) continue;
+          if(c.type === "text") items.push(strLit(fld(c, "TEXT") || "")); else items.push((py ? "str(" : "String(") + ex(c)[0] + ")"); }
+        if(!items.length) return ['""', 9];
+        return [items.join(" + "), items.length > 1 ? 5 : 9];
+      }
+      if(t === "text_length"){ const a = ex(inp(b, "VALUE"), '""')[0]; return [py ? "len(" + a + ")" : "String(" + a + ").length", 9]; }
+      if(t === "text_prompt_ext" || t === "text_prompt"){
+        const q = t === "text_prompt" ? strLit(fld(b, "TEXT") || "") : ex(inp(b, "TEXT"), '""')[0];
+        const num = fld(b, "TYPE") === "NUMBER";
+        if(py) return [num ? "float(input(" + q + "))" : "input(" + q + ")", 9];
+        return [num ? "Number(await ask(" + q + "))" : "(await ask(" + q + "))", 9];
+      }
+      if(t === "procedures_callreturn"){
+        const nm = safeName(b.extraState && b.extraState.name || "f", lang);
+        const n = ((b.extraState && b.extraState.params) || []).length;
+        const a = []; for(let i = 0; i < n; i++) a.push(ex(inp(b, "ARG" + i))[0]);
+        return [py ? nm + "(" + a.join(", ") + ")" : "(await " + nm + "(" + a.join(", ") + "))", 9];
+      }
+      const c = byType[t];
+      if(c && VALS.includes(c)) return [(py ? c.py : c.js) + "(" + argList(b, c) + ")", 9];
+      unsupported.add(t); return ["0", 9];
+    }
+    function bin(a, bb, op, p, fb){
+      const [sa, pa] = ex(a, fb); const [sb, pb] = ex(bb, fb);
+      const assoc = ["+","*","and","or","&&","||"].includes(op);
+      const left = (pa < p || (op === "**" && pa <= p)) ? "(" + sa + ")" : sa;
+      const right = (pb < p || (pb === p && !assoc && op !== "**")) ? "(" + sb + ")" : sb;
+      return left + " " + op + " " + right;
+    }
+    function argList(b, c){
+      return c.args.map(a => {
+        if(a.kind === "drop") return dropText(a, fld(b, a.k));
+        if(a.kind === "field") return strLit(fld(b, a.k) || "");
+        return ex(inp(b, a.k), a.kind === "text" ? '""' : a.kind === "bool" ? (py ? "False" : "false") : "0")[0];
+      }).join(", ");
+    }
+    function chain(first){ const out = []; let b = first; while(b){ out.push(b); b = b.next && b.next.block; } return out; }
+    function assigned(first, acc){
+      chain(first).forEach(b => {
+        if(b.type === "variables_set" || b.type === "math_change" || b.type === "controls_for"){ const id = (fld(b, "VAR") || {}).id; if(id && !paramIds.has(id)) acc.add(vname(id)); }
+        Object.keys(b.inputs || {}).forEach(k => { if(/^(DO\d*|ELSE|STACK)$/.test(k) && b.inputs[k].block) assigned(b.inputs[k].block, acc); });
+      });
+      return acc;
+    }
+    function body(first, depth){
+      const lines = [];
+      const pad = IND.repeat(depth);
+      for(const b of chain(first)) stmt(b, depth, lines, pad);
+      if(!lines.length && py) lines.push(pad + "pass");
+      return lines;
+    }
+    function sub(b, k, depth){ return body(b.inputs && b.inputs[k] && b.inputs[k].block, depth); }
+    function stmt(b, depth, L, pad){
+      const t = b.type, semi = py ? "" : ";";
+      const open = (head) => py ? head + ":" : head + " {", close = () => { if(!py) L.push(pad + "}"); };
+      if(t === "controls_repeat_ext"){
+        const n = ex(inp(b, "TIMES"), "10")[0];
+        L.push(pad + open(py ? "for _ in range(" + n + ")" : "for (let count = 0; count < " + n + "; count++)"));
+        L.push(...sub(b, "DO", depth + 1)); close(); return;
+      }
+      if(t === "controls_for"){
+        const v = vname((fld(b, "VAR") || {}).id);
+        const from = ex(inp(b, "FROM"), "1")[0], toB = inp(b, "TO"), by = inp(b, "BY");
+        const byS = ex(by, "1")[0];
+        if(py){
+          let to;
+          if(toB && toB.type === "math_number") to = numLit(Number(fld(toB, "NUM")) + 1); else { const [s, p] = ex(toB, "10"); to = (p < 5 ? "(" + s + ")" : s) + " + 1"; }
+          L.push(pad + "for " + v + " in range(" + from + ", " + to + (byS === "1" ? "" : ", " + byS) + "):");
+        } else {
+          L.push(pad + "for (let " + v + " = " + from + "; " + v + " <= " + ex(toB, "10")[0] + "; " + (byS === "1" ? v + "++" : v + " += " + byS) + ") {");
+        }
+        L.push(...sub(b, "DO", depth + 1)); close(); return;
+      }
+      if(t === "controls_whileUntil"){
+        const until = fld(b, "MODE") === "UNTIL";
+        const [c, p] = ex(inp(b, "BOOL"), py ? "False" : "false");
+        const cond = until ? (py ? "not " + (p < 3 ? "(" + c + ")" : c) : (p >= 7 ? "!" + c : "!(" + c + ")")) : c;
+        L.push(pad + open(py ? "while " + cond : "while (" + cond + ")"));
+        L.push(...sub(b, "DO", depth + 1)); close(); return;
+      }
+      if(t === "ct_forever"){ L.push(pad + open(py ? "while True" : "while (true)")); L.push(...sub(b, "DO", depth + 1)); close(); return; }
+      if(t === "controls_if"){
+        const es = (b.extraState && b.extraState.elseIfCount) || 0, hasElse = !!(b.extraState && b.extraState.hasElse);
+        for(let i = 0; i <= es; i++){
+          const c = ex(inp(b, "IF" + i), py ? "False" : "false")[0];
+          if(py) L.push(pad + (i ? "elif " : "if ") + c + ":");
+          else L.push(pad + (i ? "} else if (" : "if (") + c + ") {");
+          L.push(...sub(b, "DO" + i, depth + 1));
+        }
+        if(hasElse){ L.push(pad + (py ? "else:" : "} else {")); L.push(...sub(b, "ELSE", depth + 1)); }
+        close(); return;
+      }
+      if(t === "ct_waituntil"){ const c = ex(inp(b, "C"), py ? "False" : "false")[0]; L.push(pad + (py ? "wait_until(" + c + ")" : "await waitUntil(() => " + c + ");")); return; }
+      if(t === "variables_set"){ L.push(pad + vname((fld(b, "VAR") || {}).id) + " = " + ex(inp(b, "VALUE"))[0] + semi); return; }
+      if(t === "math_change"){
+        const d = inp(b, "DELTA"); const v = vname((fld(b, "VAR") || {}).id);
+        if(d && d.type === "math_number" && Number(fld(d, "NUM")) < 0) L.push(pad + v + " -= " + numLit(-Number(fld(d, "NUM"))) + semi);
+        else L.push(pad + v + " += " + ex(d, "1")[0] + semi);
+        return;
+      }
+      if(t === "lo_say"){ L.push(pad + "say(" + ex(inp(b, "T"), '""')[0] + ")" + semi); return; }
+      if(t === "lo_sayfor"){ L.push(pad + (py ? "" : "await ") + "say(" + ex(inp(b, "T"), '""')[0] + ", " + ex(inp(b, "S"), "2")[0] + ")" + semi); return; }
+      if(t === "procedures_callnoreturn"){
+        const nm = safeName(b.extraState && b.extraState.name || "f", lang);
+        const n = ((b.extraState && b.extraState.params) || []).length;
+        const a = []; for(let i = 0; i < n; i++) a.push(ex(inp(b, "ARG" + i))[0]);
+        L.push(pad + (py ? "" : "await ") + nm + "(" + a.join(", ") + ")" + semi); return;
+      }
+      const c = byType[t];
+      if(c && CMDS.includes(c)){ L.push(pad + (!py && c.aw ? "await " : "") + (py ? c.py : c.js) + "(" + argList(b, c) + ")" + semi); return; }
+      if(c && VALS.includes(c)){ L.push(pad + (py ? c.py : c.js) + "(" + argList(b, c) + ")" + semi); return; }
+      unsupported.add(t);
+    }
+    const out = [], hatCount = {};
+    const varNames = ((json && json.variables) || []).filter(v => !paramIds.has(v.id)).map(v => safeName(v.name, lang));
+    const items = [];
+    for(const t of tops){
+      const L = [];
+      if(byType[t.type] && HATS.includes(byType[t.type])){
+        const h = byType[t.type];
+        const base = {ev_run:"on_start", ev_click:"on_click", ev_stageclick:"on_click", ev_key:"on_key", ev_msg:"on_message"}[t.type];
+        hatCount[base] = (hatCount[base] || 0) + 1;
+        const fname = base + (hatCount[base] > 1 ? "_" + hatCount[base] : "");
+        const args = argList(t, h);
+        if(py){
+          L.push("@" + h.py + (h.args.length ? "(" + args + ")" : ""));
+          L.push("def " + fname + "():");
+          const g = [...assigned(t.inputs && t.inputs.DO && t.inputs.DO.block, new Set())];
+          if(g.length) L.push(IND + "global " + g.join(", "));
+          L.push(...body(t.inputs && t.inputs.DO && t.inputs.DO.block, 1));
+        } else {
+          L.push(h.js + "(" + (h.args.length ? args + ", " : "") + "async () => {");
+          L.push(...body(t.inputs && t.inputs.DO && t.inputs.DO.block, 1));
+          L.push("});");
+        }
+      } else if(t.type === "procedures_defnoreturn" || t.type === "procedures_defreturn"){
+        const nm = safeName(fld(t, "NAME") || "f", lang);
+        const ps = ((t.extraState && t.extraState.params) || []).map(p => safeName(p.name, lang));
+        const ret = t.type === "procedures_defreturn" ? inp(t, "RETURN") : null;
+        if(py){
+          L.push("def " + nm + "(" + ps.join(", ") + "):");
+          const g = [...assigned(t.inputs && t.inputs.STACK && t.inputs.STACK.block, new Set())];
+          if(g.length) L.push(IND + "global " + g.join(", "));
+          const bl = body(t.inputs && t.inputs.STACK && t.inputs.STACK.block, 1);
+          if(t.type === "procedures_defreturn"){ if(bl.length === 1 && bl[0].trim() === "pass") bl.pop(); bl.push(IND + "return " + ex(ret)[0]); }
+          L.push(...bl);
+        } else {
+          L.push("async function " + nm + "(" + ps.join(", ") + ") {");
+          L.push(...body(t.inputs && t.inputs.STACK && t.inputs.STACK.block, 1));
+          if(t.type === "procedures_defreturn") L.push(IND + "return " + ex(ret)[0] + ";");
+          L.push("}");
+        }
+      } else {
+        L.push((py ? "# " : "// ") + "Not inside a \"when\" block, so this part doesn't run:");
+        const bl = body(t, 0); L.push(...(py ? bl.filter(l => l.trim() !== "pass") : bl));
+        if(L.length === 1) continue;
+      }
+      items.push(L.join("\n"));
+    }
+    const header = [(py ? "# " : "// ") + (opts.name || "This sprite") + "'s code. Change it here and the blocks change too!"];
+    if(py && used.random) header.push("import random");
+    if(py && used.math) header.push("import math");
+    if(varNames.length){ header.push(""); varNames.forEach(v => header.push(py ? v + " = 0" : "let " + v + " = 0;")); }
+    const text = header.join("\n") + "\n\n" + items.join("\n\n") + (items.length ? "\n" : "");
+    return {text, unsupported:[...unsupported]};
+  }
+
+  /* ---------------- TOKENIZERS ---------------- */
+  function tokPy(src){
+    const toks = [], lines = src.replace(/\r\n?/g, "\n").split("\n");
+    const indents = [0]; let depth = 0;
+    const push = (type, v, line) => toks.push({type, v, line});
+    for(let ln = 0; ln < lines.length; ln++){
+      const raw = lines[ln], lineNo = ln + 1;
+      let i = 0;
+      if(depth === 0){
+        const m = raw.match(/^[ \t]*/)[0];
+        const rest = raw.slice(m.length);
+        if(rest === "" || rest[0] === "#") continue;
+        if(m.includes("\t")) err(lineNo, "Please use spaces, not tabs, at the start of lines.");
+        const w = m.length;
+        if(w > indents[indents.length - 1]){ indents.push(w); push("INDENT", null, lineNo); }
+        else { while(w < indents[indents.length - 1]){ indents.pop(); push("DEDENT", null, lineNo); }
+          if(w !== indents[indents.length - 1]) err(lineNo, "The spaces at the start of this line don't line up with the lines above."); }
+        i = m.length;
+      }
+      while(i < raw.length){
+        const c = raw[i];
+        if(c === " " || c === "\t"){ i++; continue; }
+        if(c === "#") break;
+        if(/[0-9]/.test(c) || (c === "." && /[0-9]/.test(raw[i+1] || ""))){ const m = raw.slice(i).match(/^\d*\.?\d+(e[+-]?\d+)?/i); push("NUM", Number(m[0]), lineNo); i += m[0].length; continue; }
+        if(/[A-Za-z_]/.test(c)){ const m = raw.slice(i).match(/^[A-Za-z_][A-Za-z0-9_]*/); push("NAME", m[0], lineNo); i += m[0].length; continue; }
+        if(c === '"' || c === "'"){
+          let j = i + 1, s = "";
+          while(j < raw.length && raw[j] !== c){
+            if(raw[j] === "\\"){ const n = raw[j+1]; j += 2;
+              if(n === "n") s += "\n"; else if(n === "t") s += "\t"; else if(n === "u"){ s += String.fromCharCode(parseInt(raw.substr(j, 4), 16)); j += 4; } else s += n; continue; }
+            s += raw[j++];
+          }
+          if(j >= raw.length) err(lineNo, "This text is missing its closing quote mark " + c + ".");
+          push("STR", s, lineNo); i = j + 1; continue;
+        }
+        const ops = ["**","//","==","!=","<=",">=","+=","-=","*=","/="];
+        const two = raw.substr(i, 2);
+        if(ops.includes(two)){ push("OP", two, lineNo); i += 2; continue; }
+        if("()[],:.+-*/%<>=@{}".includes(c)){ if("([{".includes(c)) depth++; if(")]}".includes(c)) depth = Math.max(0, depth - 1); push("OP", c, lineNo); i++; continue; }
+        err(lineNo, "I don't understand the character \"" + c + "\" here.");
+      }
+      if(depth === 0) push("NEWLINE", null, lineNo);
+    }
+    while(indents.length > 1){ indents.pop(); push("DEDENT", null, lines.length); }
+    push("EOF", null, lines.length);
+    return toks;
+  }
+  function tokJs(src){
+    const toks = []; let i = 0, line = 1; src = src.replace(/\r\n?/g, "\n");
+    const push = (type, v) => toks.push({type, v, line});
+    const ops = ["===","!==","**=","==","!=","<=",">=","&&","||","++","--","+=","-=","*=","/=","=>","**"];
+    while(i < src.length){
+      const c = src[i];
+      if(c === "\n"){ line++; i++; continue; }
+      if(c === " " || c === "\t"){ i++; continue; }
+      if(src.startsWith("//", i)){ while(i < src.length && src[i] !== "\n") i++; continue; }
+      if(src.startsWith("/*", i)){ const e = src.indexOf("*/", i + 2); const end = e < 0 ? src.length : e + 2; line += (src.slice(i, end).match(/\n/g) || []).length; i = end; continue; }
+      if(c === "`") err(line, "Backtick text (`...`) isn't supported yet. Use \"quotes\" and + instead.");
+      if(/[0-9]/.test(c) || (c === "." && /[0-9]/.test(src[i+1] || ""))){ const m = src.slice(i).match(/^\d*\.?\d+(e[+-]?\d+)?/i); push("NUM", Number(m[0])); i += m[0].length; continue; }
+      if(/[A-Za-z_$]/.test(c)){ const m = src.slice(i).match(/^[A-Za-z_$][A-Za-z0-9_$]*/); push("NAME", m[0]); i += m[0].length; continue; }
+      if(c === '"' || c === "'"){
+        let j = i + 1, s = "";
+        while(j < src.length && src[j] !== c && src[j] !== "\n"){
+          if(src[j] === "\\"){ const n = src[j+1]; j += 2;
+            if(n === "n") s += "\n"; else if(n === "t") s += "\t"; else if(n === "u"){ s += String.fromCharCode(parseInt(src.substr(j, 4), 16)); j += 4; } else s += n; continue; }
+          s += src[j++];
+        }
+        if(src[j] !== c) err(line, "This text is missing its closing quote mark " + c + ".");
+        push("STR", s); i = j + 1; continue;
+      }
+      const op = ops.find(o => src.startsWith(o, i));
+      if(op){ push("OP", op); i += op.length; continue; }
+      if("(){}[],;:.+-*/%<>=!?".includes(c)){ push("OP", c); i++; continue; }
+      err(line, "I don't understand the character \"" + c + "\" here.");
+    }
+    push("EOF", null);
+    return toks;
+  }
+
+  /* ---------------- PARSERS -> common tree ---------------- */
+  // stmt: call | assign | if | while | forever | repeat | for | return | waituntil
+  // expr: num | str | bool | name | bin | un | call | len | ask
+  function Parser(toks){ this.t = toks; this.p = 0; }
+  Parser.prototype = {
+    peek(o){ return this.t[this.p + (o || 0)]; },
+    next(){ return this.t[this.p++]; },
+    is(type, v){ const k = this.peek(); return k.type === type && (v === undefined || k.v === v); },
+    isOp(v){ return this.is("OP", v); },
+    eat(type, v){ if(this.is(type, v)){ return this.next(); } return null; },
+    expect(type, v, what){
+      const k = this.peek();
+      if(k.type === type && (v === undefined || k.v === v)) return this.next();
+      err(k.line, "I expected " + (what || (v ? "\"" + v + "\"" : type.toLowerCase())) + " here" + (k.type === "EOF" ? " but the code ended." : k.type === "NEWLINE" ? " before the end of the line." : ", not " + (k.v != null ? "\"" + k.v + "\"" : k.type.toLowerCase()) + "."));
+    }
+  };
+  // ---- Python ----
+  function parsePy(src){
+    const P = new Parser(tokPy(src));
+    const items = []; let loose = null, lastLooseLine = -9;
+    const exprP = () => orE();
+    function orE(){ let a = andE(); while(P.is("NAME","or")){ const l = P.next().line; a = {k:"bin", op:"or", a, b:andE(), line:l}; } return a; }
+    function andE(){ let a = notE(); while(P.is("NAME","and")){ const l = P.next().line; a = {k:"bin", op:"and", a, b:notE(), line:l}; } return a; }
+    function notE(){ if(P.is("NAME","not")){ const l = P.next().line; return {k:"un", op:"not", a:notE(), line:l}; } return cmpE(); }
+    function cmpE(){
+      const a = addE(); const k = P.peek();
+      if(k.type === "OP" && ["==","!=","<","<=",">",">="].includes(k.v)){ P.next(); const b = addE();
+        const k2 = P.peek(); if(k2.type === "OP" && ["==","!=","<","<=",">",">="].includes(k2.v)) err(k2.line, "Compare two things at a time, like a < b and b < c.");
+        return {k:"bin", op:k.v, a, b, line:k.line}; }
+      if(k.type === "NAME" && (k.v === "is" || k.v === "in")) err(k.line, "\"" + k.v + "\" isn't something blocks can do. Try == instead.");
+      return a;
+    }
+    function addE(){ let a = mulE(); while(P.isOp("+") || P.isOp("-")){ const k = P.next(); a = {k:"bin", op:k.v, a, b:mulE(), line:k.line}; } return a; }
+    function mulE(){ let a = unE(); while(P.isOp("*") || P.isOp("/") || P.isOp("%") || P.isOp("//")){ const k = P.next(); if(k.v === "//") err(k.line, "Blocks can't do // yet. Use / to divide, then round() if you need a whole number."); a = {k:"bin", op:k.v, a, b:unE(), line:k.line}; } return a; }
+    function unE(){ if(P.isOp("-")){ const l = P.next().line; const a = unE(); return a.k === "num" ? {k:"num", v:-a.v, line:l} : {k:"un", op:"-", a, line:l}; } if(P.isOp("+")){ P.next(); return unE(); } return powE(); }
+    function powE(){ const a = postE(); if(P.isOp("**")){ const l = P.next().line; return {k:"bin", op:"**", a, b:unE(), line:l}; } return a; }
+    function postE(){
+      let e = atom();
+      for(;;){
+        if(P.isOp(".")){ P.next(); const n = P.expect("NAME", undefined, "a name after the dot");
+          if(e.k === "name") e = {k:"name", v:e.v + "." + n.v, line:e.line};
+          else err(n.line, "Blocks can't use \"." + n.v + "\" here."); continue; }
+        if(P.isOp("(")){ const l = P.next().line; const args = [];
+          if(!P.isOp(")")){ do { if(P.isOp(")")) break; args.push(exprP()); } while(P.eat("OP", ",")); }
+          P.expect("OP", ")", "a closing bracket )");
+          if(e.k !== "name") err(l, "Only named commands can be called with ( ).");
+          e = {k:"call", name:e.v, args, line:e.line}; continue; }
+        if(P.isOp("[")) err(P.peek().line, "Lists and [ ] aren't something blocks can do yet.");
+        return e;
+      }
+    }
+    function atom(){
+      const k = P.peek();
+      if(k.type === "NUM"){ P.next(); return {k:"num", v:k.v, line:k.line}; }
+      if(k.type === "STR"){ P.next(); return {k:"str", v:k.v, line:k.line}; }
+      if(k.type === "NAME"){
+        if(k.v === "True" || k.v === "False"){ P.next(); return {k:"bool", v:k.v === "True", line:k.line}; }
+        if(k.v === "None"){ P.next(); return {k:"num", v:0, line:k.line, none:true}; }
+        if(["lambda","if","for","while","def","import","return"].includes(k.v)) err(k.line, "\"" + k.v + "\" can't go inside a value here.");
+        P.next(); return {k:"name", v:k.v, line:k.line};
+      }
+      if(k.type === "OP" && k.v === "("){ P.next(); const e = exprP(); P.expect("OP", ")", "a closing bracket )"); return e; }
+      err(k.line, k.type === "NEWLINE" || k.type === "EOF" ? "Something is missing at the end of this line." : "I didn't expect \"" + k.v + "\" here.");
+    }
+    function suite(){
+      if(P.eat("NEWLINE")){
+        if(!P.eat("INDENT")) err(P.peek().line, "The lines inside need to be moved in with spaces (indented).");
+        const out = []; while(!P.eat("DEDENT")){ if(P.is("EOF")) break; const s = stmt(); if(s) out.push(s); }
+        return out;
+      }
+      const s = simple(); P.expect("NEWLINE", undefined, "the end of the line"); return s ? [s] : [];
+    }
+    function stmt(){
+      const k = P.peek();
+      if(k.type === "NAME"){
+        if(k.v === "if"){ P.next(); const branches = [{cond:exprP(), body:null, line:k.line}]; P.expect("OP", ":", "a colon :"); branches[0].body = suite();
+          let els = null;
+          while(P.is("NAME","elif")){ const l = P.next().line; const c = exprP(); P.expect("OP", ":", "a colon :"); branches.push({cond:c, body:suite(), line:l}); }
+          if(P.is("NAME","else")){ P.next(); P.expect("OP", ":", "a colon :"); els = suite(); }
+          return {k:"if", branches, els, line:k.line}; }
+        if(k.v === "while"){ P.next(); const c = exprP(); P.expect("OP", ":", "a colon :"); const b = suite();
+          if(c.k === "bool" && c.v) return {k:"forever", body:b, line:k.line};
+          if(c.k === "un" && c.op === "not") return {k:"while", until:true, cond:c.a, body:b, line:k.line};
+          return {k:"while", until:false, cond:c, body:b, line:k.line}; }
+        if(k.v === "for"){ P.next(); const v = P.expect("NAME", undefined, "a variable name").v; P.expect("NAME", "in", "\"in\"");
+          const r = P.expect("NAME", undefined, "range(...)"); if(r.v !== "range") err(r.line, "Blocks can only loop with range(...), like: for i in range(10):");
+          P.expect("OP", "("); const args = []; do { args.push(exprP()); } while(P.eat("OP", ","));
+          P.expect("OP", ")"); P.expect("OP", ":", "a colon :"); const b = suite();
+          if(args.length > 3) err(k.line, "range() can have up to 3 numbers.");
+          if(args.length === 1 && (v === "_" || v === "count")) return {k:"repeat", times:args[0], body:b, line:k.line};
+          const from = args.length === 1 ? {k:"num", v:0} : args[0];
+          const end = args.length === 1 ? args[0] : args[1];
+          const to = end.k === "num" ? {k:"num", v:end.v - 1} : (end.k === "bin" && end.op === "+" && end.b.k === "num" && end.b.v === 1) ? end.a : {k:"bin", op:"-", a:end, b:{k:"num", v:1}, line:k.line};
+          return {k:"for", v, from, to, by: args[2] || {k:"num", v:1}, body:b, line:k.line}; }
+        if(["class","try","with","lambda","yield","break","continue","del","raise","assert","async","await","nonlocal"].includes(k.v)) err(k.line, "\"" + k.v + "\" isn't something blocks can do yet.");
+        if(k.v === "def") err(k.line, "Make functions at the left edge, not inside other code.");
+      }
+      const s = simple(); P.expect("NEWLINE", undefined, "the end of the line"); return s;
+    }
+    function simple(){
+      const k = P.peek();
+      if(k.type === "NAME"){
+        if(k.v === "pass"){ P.next(); return null; }
+        if(k.v === "global"){ while(!P.is("NEWLINE") && !P.is("EOF")) P.next(); return null; }
+        if(k.v === "return"){ P.next(); return {k:"return", value: P.is("NEWLINE") ? null : exprP(), line:k.line}; }
+        if(k.v === "import" || k.v === "from"){ while(!P.is("NEWLINE") && !P.is("EOF")) P.next(); return null; }
+        const n = P.peek(1);
+        if(n.type === "OP" && ["=","+=","-=","*=","/="].includes(n.v)){
+          if(n.v === "*=" || n.v === "/=") err(n.line, "Blocks can do = , += and -= . Try: x = x * 2");
+          P.next(); P.next(); return {k:"assign", name:k.v, op:n.v, value:exprP(), line:k.line};
+        }
+      }
+      const e = exprP();
+      if(e.k !== "call") err(e.line || k.line, "This line doesn't do anything by itself. Use it inside a command, like print(...).");
+      return {k:"callstmt", call:e, line:e.line};
+    }
+    while(!P.is("EOF")){
+      if(P.eat("NEWLINE")) continue;
+      const k = P.peek();
+      if(k.type === "INDENT") err(k.line, "This line has extra spaces at the start. Move it to the left edge.");
+      if(k.type === "OP" && k.v === "@"){
+        P.next(); const hn = P.expect("NAME", undefined, "a when name like when_run").v; const args = [];
+        if(P.eat("OP", "(")){ if(!P.isOp(")")) do { args.push(exprP()); } while(P.eat("OP", ",")); P.expect("OP", ")"); }
+        P.expect("NEWLINE"); while(P.eat("NEWLINE"));
+        const d = P.expect("NAME", "def", "\"def\" on the line after @" + hn);
+        P.expect("NAME"); P.expect("OP", "("); P.expect("OP", ")", "empty brackets () (when functions don't take inputs)"); P.expect("OP", ":", "a colon :");
+        items.push({kind:"hat", name:hn, args, body:suite(), line:k.line}); loose = null; continue;
+      }
+      if(k.type === "NAME" && k.v === "def"){
+        P.next(); const nm = P.expect("NAME", undefined, "a function name").v; P.expect("OP", "(");
+        const ps = []; if(!P.isOp(")")) do { ps.push(P.expect("NAME", undefined, "an input name").v); } while(P.eat("OP", ","));
+        P.expect("OP", ")"); P.expect("OP", ":", "a colon :");
+        items.push({kind:"def", name:nm, params:ps, body:suite(), line:k.line}); loose = null; continue;
+      }
+      if(k.type === "NAME" && P.peek(1).type === "OP" && P.peek(1).v === "="){
+        const v = P.peek(2), after = P.peek(3);
+        const isLit = (v.type === "NUM" || (v.type === "NAME" && v.v === "None")) && after.type === "NEWLINE";
+        const isNegLit = v.type === "OP" && v.v === "-" && after.type === "NUM" && P.peek(4).type === "NEWLINE";
+        if((isLit && v.type === "NUM" && v.v !== 0) || isNegLit) err(k.line, "Every variable starts at 0 in blocks. To start " + k.v + " at a different number, set it inside @when_run, like:  " + k.v + " = " + (isNegLit ? "-" + after.v : v.v));
+        if(isLit || isNegLit){ P.next(); P.next(); P.next(); if(isNegLit) P.next(); P.expect("NEWLINE"); items.push({kind:"var", name:k.v, line:k.line}); continue; }
+      }
+      const s = stmt(); if(!s) continue;
+      if(!loose || s.line - lastLooseLine > 1){ loose = {kind:"loose", body:[], line:s.line}; items.push(loose); }
+      loose.body.push(s); lastLooseLine = s.line + countLines(s);
+    }
+    return items;
+  }
+  function countLines(s){ let n = 0; ["body","els"].forEach(k => { if(Array.isArray(s[k])) n += s[k].length + 1; }); if(s.branches) s.branches.forEach(b => n += b.body.length + 1); return n; }
+  // ---- JavaScript ----
+  function parseJs(src){
+    const P = new Parser(tokJs(src));
+    const items = []; let loose = null, lastLooseLine = -9;
+    const exprP = () => orE();
+    function orE(){ let a = andE(); while(P.isOp("||")){ const l = P.next().line; a = {k:"bin", op:"or", a, b:andE(), line:l}; } return a; }
+    function andE(){ let a = eqE(); while(P.isOp("&&")){ const l = P.next().line; a = {k:"bin", op:"and", a, b:eqE(), line:l}; } return a; }
+    function eqE(){ let a = relE(); while(["===","!==","==","!="].some(o => P.isOp(o))){ const k = P.next(); a = {k:"bin", op: k.v.startsWith("!") ? "!=" : "==", a, b:relE(), line:k.line}; } return a; }
+    function relE(){ let a = addE(); while(["<","<=",">",">="].some(o => P.isOp(o))){ const k = P.next(); a = {k:"bin", op:k.v, a, b:addE(), line:k.line}; } return a; }
+    function addE(){ let a = mulE(); while(P.isOp("+") || P.isOp("-")){ const k = P.next(); a = {k:"bin", op:k.v, a, b:mulE(), line:k.line}; } return a; }
+    function mulE(){ let a = powE(); while(P.isOp("*") || P.isOp("/") || P.isOp("%")){ const k = P.next(); a = {k:"bin", op:k.v, a, b:powE(), line:k.line}; } return a; }
+    function powE(){ const a = unE(); if(P.isOp("**")){ const l = P.next().line; return {k:"bin", op:"**", a, b:powE(), line:l}; } return a; }
+    function unE(){
+      if(P.isOp("!")){ const l = P.next().line; return {k:"un", op:"not", a:unE(), line:l}; }
+      if(P.isOp("-")){ const l = P.next().line; const a = unE(); return a.k === "num" ? {k:"num", v:-a.v, line:l} : {k:"un", op:"-", a, line:l}; }
+      if(P.isOp("+")){ P.next(); return unE(); }
+      if(P.is("NAME","await")){ P.next(); return unE(); }
+      return postE();
+    }
+    function postE(){
+      let e = atom();
+      for(;;){
+        if(P.isOp(".")){ P.next(); const n = P.expect("NAME", undefined, "a name after the dot");
+          if(n.v === "length"){ e = {k:"len", a:e, line:n.line}; continue; }
+          if(e.k === "name") e = {k:"name", v:e.v + "." + n.v, line:e.line};
+          else err(n.line, "Blocks can't use \"." + n.v + "\" here."); continue; }
+        if(P.isOp("(")){ const l = P.next().line; const args = [];
+          if(!P.isOp(")")) do { if(P.isOp(")")) break; args.push(argE()); } while(P.eat("OP", ","));
+          P.expect("OP", ")", "a closing bracket )");
+          if(e.k !== "name") err(l, "Only named commands can be called with ( ).");
+          e = {k:"call", name:e.v, args, line:e.line}; continue; }
+        if(P.isOp("[")) err(P.peek().line, "Lists and [ ] aren't something blocks can do yet.");
+        if(P.isOp("++") || P.isOp("--")) return e;
+        return e;
+      }
+    }
+    function argE(){
+      // arrow function only allowed for waitUntil(() => cond)
+      if(P.isOp("(") && P.peek(1).type === "OP" && P.peek(1).v === ")" && P.peek(2).type === "OP" && P.peek(2).v === "=>"){
+        const l = P.next().line; P.next(); P.next(); if(P.isOp("{")) err(l, "Write waitUntil(() => something) on one line, without { }."); return {k:"lambda", body:exprP(), line:l};
+      }
+      return exprP();
+    }
+    function atom(){
+      const k = P.peek();
+      if(k.type === "NUM"){ P.next(); return {k:"num", v:k.v, line:k.line}; }
+      if(k.type === "STR"){ P.next(); return {k:"str", v:k.v, line:k.line}; }
+      if(k.type === "NAME"){
+        if(k.v === "true" || k.v === "false"){ P.next(); return {k:"bool", v:k.v === "true", line:k.line}; }
+        if(["function","new","class","typeof","this","null","undefined"].includes(k.v)) err(k.line, "\"" + k.v + "\" isn't something blocks can do here.");
+        P.next(); return {k:"name", v:k.v, line:k.line};
+      }
+      if(k.type === "OP" && k.v === "("){ P.next(); const e = exprP(); P.expect("OP", ")", "a closing bracket )"); return e; }
+      err(k.line, k.type === "EOF" ? "The code ended too early. Is a } or ) missing?" : "I didn't expect \"" + k.v + "\" here.");
+    }
+    function semi(){ if(!P.eat("OP", ";")){ const k = P.peek(); if(!(k.type === "OP" && k.v === "}") && k.type !== "EOF" && k.line === P.t[P.p - 1].line) err(k.line, "Add a ; at the end of the command."); } }
+    function blockOrStmt(){
+      if(P.eat("OP", "{")){ const out = []; while(!P.eat("OP", "}")){ if(P.is("EOF")) err(P.peek().line, "A closing } is missing."); const s = stmt(); if(s) out.push(...(Array.isArray(s) ? s : [s])); } return out; }
+      const s = stmt(); return s ? (Array.isArray(s) ? s : [s]) : [];
+    }
+    function stmt(){
+      const k = P.peek();
+      if(k.type === "OP" && k.v === ";"){ P.next(); return null; }
+      if(k.type === "OP" && k.v === "{") return blockOrStmt();
+      if(k.type === "NAME"){
+        if(k.v === "if"){ P.next(); P.expect("OP", "("); const branches = [{cond:exprP(), line:k.line}]; P.expect("OP", ")"); branches[0].body = blockOrStmt();
+          let els = null;
+          while(P.is("NAME","else")){ P.next();
+            if(P.is("NAME","if")){ const l = P.next().line; P.expect("OP", "("); const c = exprP(); P.expect("OP", ")"); branches.push({cond:c, body:blockOrStmt(), line:l}); }
+            else { els = blockOrStmt(); break; } }
+          return {k:"if", branches, els, line:k.line}; }
+        if(k.v === "while"){ P.next(); P.expect("OP", "("); const c = exprP(); P.expect("OP", ")"); const b = blockOrStmt();
+          if(c.k === "bool" && c.v) return {k:"forever", body:b, line:k.line};
+          if(c.k === "un" && c.op === "not") return {k:"while", until:true, cond:c.a, body:b, line:k.line};
+          return {k:"while", until:false, cond:c, body:b, line:k.line}; }
+        if(k.v === "for"){ P.next(); P.expect("OP", "(");
+          P.eat("NAME","let") || P.eat("NAME","var");
+          const v = P.expect("NAME", undefined, "a variable name").v; P.expect("OP", "="); const from = exprP(); P.expect("OP", ";");
+          const cv = P.expect("NAME", undefined, "the loop variable").v; const op = P.next();
+          if(cv !== v || !["<","<="].includes(op.v)) err(op.line, "Blocks can count up with for loops like: for (let i = 1; i <= 10; i++)");
+          const lim = exprP(); P.expect("OP", ";");
+          let by = {k:"num", v:1};
+          if(P.isOp("++")){ P.next(); P.expect("NAME"); }
+          else { const uv = P.expect("NAME", undefined, "the loop variable").v; if(uv !== v) err(k.line, "Change the loop variable in the last part, like i++.");
+            if(P.eat("OP","++")){} else if(P.eat("OP","+=")) by = exprP(); else err(P.peek().line, "Use i++ or i += 2 to count up."); }
+          P.expect("OP", ")"); const b = blockOrStmt();
+          if(op.v === "<" && from.k === "num" && from.v === 0 && (v === "count" || v === "_") && by.k === "num" && by.v === 1) return {k:"repeat", times:lim, body:b, line:k.line};
+          const to = op.v === "<=" ? lim : (lim.k === "num" ? {k:"num", v:lim.v - 1} : {k:"bin", op:"-", a:lim, b:{k:"num", v:1}});
+          return {k:"for", v, from, to, by, body:b, line:k.line}; }
+        if(k.v === "return"){ P.next(); const v = P.isOp(";") || P.isOp("}") ? null : exprP(); semi(); return {k:"return", value:v, line:k.line}; }
+        if(k.v === "let" || k.v === "var" || k.v === "const"){ P.next(); const n = P.expect("NAME", undefined, "a variable name").v; let val = {k:"num", v:0, line:k.line};
+          if(P.eat("OP", "=")) val = exprP(); semi(); return {k:"assign", name:n, op:"=", value:val, line:k.line, decl:true}; }
+        if(["function","async","class","try","switch","do","break","continue","throw","new"].includes(k.v)) err(k.line, "\"" + k.v + "\" isn't something blocks can do here.");
+        const n = P.peek(1);
+        if(n.type === "OP" && ["=","+=","-=","*=","/="].includes(n.v)){
+          if(n.v === "*=" || n.v === "/=") err(n.line, "Blocks can do = , += and -= . Try: x = x * 2;");
+          P.next(); P.next(); const val = exprP(); semi(); return {k:"assign", name:k.v, op:n.v, value:val, line:k.line}; }
+        if(n.type === "OP" && (n.v === "++" || n.v === "--")){ P.next(); P.next(); semi(); return {k:"assign", name:k.v, op: n.v === "++" ? "+=" : "-=", value:{k:"num", v:1}, line:k.line}; }
+      }
+      const e = exprP();
+      if(e.k !== "call") err(e.line || k.line, "This line doesn't do anything by itself. Use it inside a command, like print(...);");
+      semi();
+      return {k:"callstmt", call:e, line:e.line};
+    }
+    function fnBody(){ P.expect("OP", "{", "a { to start the function"); const out = []; while(!P.eat("OP", "}")){ if(P.is("EOF")) err(P.peek().line, "A closing } is missing."); const s = stmt(); if(s) out.push(...(Array.isArray(s) ? s : [s])); } return out; }
+    while(!P.is("EOF")){
+      const k = P.peek();
+      if(k.type === "OP" && k.v === ";"){ P.next(); continue; }
+      if(k.type === "NAME" && hatByName.js[k.v] && P.peek(1).type === "OP" && P.peek(1).v === "("){
+        P.next(); P.next(); const args = [];
+        while(!(P.is("NAME","async") || (P.isOp("(") && P.peek(1).v === ")") || P.is("NAME","function"))){ args.push(exprP()); P.expect("OP", ",", "a comma"); }
+        P.eat("NAME","async");
+        if(P.eat("NAME","function")){ P.expect("OP","("); P.expect("OP",")"); }
+        else { P.expect("OP", "("); P.expect("OP", ")"); P.expect("OP", "=>", "=>"); }
+        const body = fnBody(); P.expect("OP", ")", "a ) to close " + k.v + "("); semi();
+        items.push({kind:"hat", name:k.v, args, body, line:k.line}); loose = null; continue;
+      }
+      if(k.type === "NAME" && (k.v === "function" || (k.v === "async" && P.peek(1).v === "function"))){
+        if(k.v === "async") P.next(); P.next();
+        const nm = P.expect("NAME", undefined, "a function name").v; P.expect("OP", "(");
+        const ps = []; if(!P.isOp(")")) do { ps.push(P.expect("NAME", undefined, "an input name").v); } while(P.eat("OP", ","));
+        P.expect("OP", ")");
+        items.push({kind:"def", name:nm, params:ps, body:fnBody(), line:k.line}); loose = null; continue;
+      }
+      if(k.type === "NAME" && (k.v === "let" || k.v === "var" || k.v === "const")){
+        const n = P.peek(1), eq = P.peek(2), v = P.peek(3), v2 = P.peek(4);
+        const lit = n.type === "NAME" && ((eq.type === "OP" && eq.v === ";") ||
+          (eq.type === "OP" && eq.v === "=" && ((v.type === "NUM" && v2.type === "OP" && v2.v === ";") || (v.type === "OP" && v.v === "-" && v2.type === "NUM" && P.peek(5).v === ";"))));
+        if(lit && eq.v === "=" && !(v.type === "NUM" && v.v === 0)) err(k.line, "Every variable starts at 0 in blocks. To start " + n.v + " at a different number, set it inside whenRun, like:  " + n.v + " = " + (v.type === "OP" ? "-" + v2.v : v.v) + ";");
+        if(lit){ P.next(); P.next(); if(P.eat("OP","=")){ P.eat("OP","-"); P.next(); } P.expect("OP", ";"); items.push({kind:"var", name:n.v, line:k.line}); continue; }
+      }
+      const s = stmt(); if(!s) continue;
+      const arr = Array.isArray(s) ? s : [s];
+      for(const x of arr){
+        if(!loose || x.line - lastLooseLine > 1){ loose = {kind:"loose", body:[], line:x.line}; items.push(loose); }
+        loose.body.push(x); lastLooseLine = x.line + countLines(x);
+      }
+    }
+    return items;
+  }
+
+  /* ---------------- common tree -> blocks ---------------- */
+  function toBlocks(items, lang, opts){
+    const py = lang === "py";
+    const isStage = !!opts.isStage;
+    const old = opts.oldJson || {};
+    const oldVars = (old.variables || []);
+    const varId = {}; let idn = 0;
+    const findOldVar = n => oldVars.find(v => v.name === n) || oldVars.find(v => safeName(v.name, lang) === n);
+    function vid(name){
+      if(varId[name]) return varId[name];
+      const o = findOldVar(name);
+      varId[name] = {id: o ? o.id : "v" + Date.now().toString(36) + "_" + (idn++) + "_" + Math.random().toString(36).slice(2, 6), name: o ? o.name : name};
+      return varId[name];
+    }
+    const known = new Set();
+    const procs = {};
+    // pass 1: names
+    for(const it of items){
+      if(it.kind === "var") known.add(it.name);
+      if(it.kind === "def"){
+        if(procs[it.name]) err(it.line, "There are two functions called " + it.name + ".");
+        const last = it.body[it.body.length - 1];
+        const ret = !!(last && last.k === "return" && last.value);
+        const oldDef = ((old.blocks && old.blocks.blocks) || []).find(b => b.type && b.type.indexOf("procedures_def") === 0 && (b.fields.NAME === it.name || safeName(b.fields.NAME, lang) === it.name));
+        procs[it.name] = {params: it.params, ret, line: it.line, label: oldDef ? oldDef.fields.NAME : it.name};
+        it.params.forEach(p => known.add(p));
+      }
+    }
+    const walk = (list, fn) => list.forEach(s => { fn(s); if(s.body) walk(s.body, fn); if(s.els) walk(s.els, fn); if(s.branches) s.branches.forEach(b => walk(b.body, fn)); });
+    items.forEach(it => { if(it.body) walk(it.body, s => { if(s.k === "assign" && (s.op === "=" || s.decl)) known.add(s.name); if(s.k === "for") known.add(s.v); }); });
+    // expressions
+    const num = v => ({type:"math_number", fields:{NUM:v}});
+    const txt = v => ({type:"text", fields:{TEXT:v}});
+    function wrap(e, kind){
+      if(kind === "num"){ if(e.k === "num") return {shadow:num(e.v)}; return {shadow:num(0), block:val(e)}; }
+      if(kind === "text"){ if(e.k === "str") return {shadow:txt(e.v)}; return {shadow:txt(""), block:val(e)}; }
+      return {block:val(e)};
+    }
+    function isStrish(e){ return e.k === "str" || (e.k === "call" && (e.name === "str" || e.name === "String")); }
+    function flatPlus(e, out){ if(e.k === "bin" && e.op === "+"){ flatPlus(e.a, out); flatPlus(e.b, out); } else out.push(e); return out; }
+    function nameOf(e){ return e.k === "call" ? e.name : ""; }
+    function val(e){
+      switch(e.k){
+        case "num": return num(e.v);
+        case "str": return txt(e.v);
+        case "bool": return {type:"logic_boolean", fields:{BOOL: e.v ? "TRUE" : "FALSE"}};
+        case "name":
+          if(!known.has(e.v)){
+            if(byName[lang][e.v] || hatByName[lang][e.v]) err(e.line, e.v + " is a command, so it needs brackets: " + e.v + "()");
+            err(e.line, "I don't know a variable called \"" + e.v + "\". Make it first, like " + (py ? e.v + " = 0" : "let " + e.v + " = 0;"));
+          }
+          return {type:"variables_get", fields:{VAR:{id: vid(e.v).id}}};
+        case "un":
+          if(e.op === "not") return {type:"logic_negate", inputs:{BOOL:{block:val(e.a)}}};
+          return {type:"math_arithmetic", fields:{OP:"MINUS"}, inputs:{A:{shadow:num(0)}, B:wrap(e.a, "num")}};
+        case "len": return {type:"text_length", inputs:{VALUE: wrap(unStr(e.a), "text")}};
+        case "lambda": err(e.line, "=> can only be used inside waitUntil(() => ...).");
+        case "bin": {
+          if(e.op === "+"){
+            const parts = flatPlus(e, []);
+            if(parts.some(isStrish)){
+              const inputs = {}; parts.forEach((p, i) => { inputs["ADD" + i] = {block: val(unStr(p))}; });
+              return {type:"text_join", extraState:{itemCount: parts.length}, inputs};
+            }
+          }
+          const ar = {"+":"ADD","-":"MINUS","*":"MULTIPLY","/":"DIVIDE","**":"POWER"}[e.op];
+          if(ar) return {type:"math_arithmetic", fields:{OP:ar}, inputs:{A:wrap(e.a, "num"), B:wrap(e.b, "num")}};
+          if(e.op === "%") return {type:"math_modulo", inputs:{DIVIDEND:wrap(e.a, "num"), DIVISOR:wrap(e.b, "num")}};
+          const cm = {"==":"EQ","!=":"NEQ","<":"LT","<=":"LTE",">":"GT",">=":"GTE"}[e.op];
+          if(cm) return {type:"logic_compare", fields:{OP:cm}, inputs:{A:{block:val(e.a)}, B:{block:val(e.b)}}};
+          if(e.op === "and" || e.op === "or") return {type:"logic_operation", fields:{OP: e.op === "and" ? "AND" : "OR"}, inputs:{A:{block:val(e.a)}, B:{block:val(e.b)}}};
+          err(e.line, "I don't know how to do \"" + e.op + "\" with blocks.");
+        }
+        case "call": return callVal(e);
+      }
+      err(e.line, "Blocks can't do that yet.");
+    }
+    function unStr(e){ return (e.k === "call" && (e.name === "str" || e.name === "String") && e.args.length === 1) ? e.args[0] : e; }
+    function needArgs(e, n, example){ if(e.args.length !== n) err(e.line, e.name + "() needs " + (n === 0 ? "nothing inside the brackets" : n === 1 ? "1 thing inside the brackets" : n + " things inside the brackets, separated by commas") + (example ? ". Like: " + example : ".")); }
+    function callVal(e){
+      const n = e.name;
+      const isAsk = x => x.k === "call" && (py ? x.name === "input" : x.name === "ask");
+      if(isAsk(e)){ if(e.args.length > 1) needArgs(e, 1); return {type:"text_prompt_ext", fields:{TYPE:"TEXT"}, inputs:{TEXT: wrap(e.args[0] || {k:"str", v:""}, "text")}}; }
+      if((py && (n === "float" || n === "int")) || (!py && n === "Number")){
+        if(e.args.length === 1 && isAsk(e.args[0])){ const q = e.args[0].args[0] || {k:"str", v:""}; return {type:"text_prompt_ext", fields:{TYPE:"NUMBER"}, inputs:{TEXT: wrap(q, "text")}}; }
+        err(e.line, n + "() only works around " + (py ? "input()" : "ask()") + " in blocks.");
+      }
+      if(n === "str" || n === "String"){ needArgs(e, 1); return {type:"text_join", extraState:{itemCount:1}, inputs:{ADD0:{block:val(e.args[0])}}}; }
+      if(py && n === "len"){ needArgs(e, 1, "len(name)"); return {type:"text_length", inputs:{VALUE: wrap(e.args[0], "text")}}; }
+      if((py && (n === "random.randint" || n === "randint")) || (!py && n === "random")){ needArgs(e, 2, py ? "random.randint(1, 10)" : "random(1, 10)"); return {type:"math_random_int", inputs:{FROM:wrap(e.args[0], "num"), TO:wrap(e.args[1], "num")}}; }
+      const rnd = py ? {"round":"ROUND", "math.ceil":"ROUNDUP", "math.floor":"ROUNDDOWN", "ceil":"ROUNDUP", "floor":"ROUNDDOWN"}[n] : {"Math.round":"ROUND","Math.ceil":"ROUNDUP","Math.floor":"ROUNDDOWN"}[n];
+      if(rnd){ needArgs(e, 1); return {type:"math_round", fields:{OP:rnd}, inputs:{NUM:wrap(e.args[0], "num")}}; }
+      if(procs[n]){
+        const p = procs[n]; if(!p.ret) err(e.line, n + "() doesn't give back a value, so put it on its own line.");
+        if(e.args.length !== p.params.length) err(e.line, n + "() needs " + p.params.length + " input" + (p.params.length === 1 ? "" : "s") + ".");
+        const inputs = {}; e.args.forEach((a, i) => inputs["ARG" + i] = {block: val(a)});
+        return {type:"procedures_callreturn", extraState:{name:p.label, params:p.params.map(x => varId[x] ? varId[x].name : x)}, inputs};
+      }
+      const c = byName[lang][n];
+      if(c && VALS.includes(c)){ checkStage(c, e); return withArgs({type:c.type}, c, e); }
+      if(c && CMDS.includes(c)) err(e.line, n + "() is a command, so put it on its own line instead of inside something.");
+      unknownCall(e);
+    }
+    function unknownCall(e){
+      const n = e.name;
+      const other = lang === "py" ? byName.js[n] : byName.py[n];
+      if(other && (py ? other.py : other.js) !== n) err(e.line, "In " + (py ? "Python" : "JavaScript") + " this is called " + (py ? other.py : other.js) + "().");
+      if(n === "say") err(e.line, "say() needs the words, and you can add seconds: say(\"Hi\", 2)");
+      if(n === "sprite" || n.indexOf("sprite") === 0) err(e.line, "Each sprite has its own code now. Pick the other sprite under the stage to code it.");
+      err(e.line, "I don't know a command called " + n + "(). Open 📖 Commands to see them all.");
+    }
+    function checkStage(c, e){
+      if(isStage && !c.st) err(e.line, "The backdrop can't use " + e.name + "(). Only sprites can.");
+    }
+    function dropVal(arg, e, line){
+      if(e.k !== "str") err(line, "This needs a name in quotes, like \"" + (arg.map === "snd" ? "pop" : arg.map === "bd" ? "Space" : arg.map === "keys" ? "space" : arg.map === "pen" ? "red" : arg.map === "rot" ? "left-right" : arg.map === "touch" ? "edge" : "hello") + "\".");
+      if(arg.kind === "field") return e.v;
+      const s = e.v, l = s.toLowerCase();
+      if(arg.map === "touch"){
+        if(l === "edge") return "edge"; if(l === "mouse" || l === "mouse pointer" || l === "mouse-pointer") return "mouse";
+        const sp = (opts.spriteNames || []).find(n => n.toLowerCase() === l);
+        if(!sp) err(line, "There's no sprite called \"" + s + "\". Check the names under the stage.");
+        return sp;
+      }
+      if(arg.map === "keys"){
+        const k = l.replace("arrow", "").replace(/\s+/g, " ").trim().replace(" key", "");
+        const ok = (MAPS.keys || []).map(p => p[1]);
+        if(ok.length && !ok.includes(k)) err(line, "I don't know the key \"" + s + "\". Try \"space\", \"up\", \"left\" or a letter like \"a\".");
+        return k;
+      }
+      if(arg.map === "snd"){
+        const k = l.replace("ta-da!", "tada").replace("ta-da", "tada");
+        const ok = (MAPS.snd || []).map(p => p[1]);
+        if(ok.length && !ok.includes(k)) err(line, "I don't know the sound \"" + s + "\". Try: " + ok.join(", ") + ".");
+        return k;
+      }
+      const m = MAPS[arg.map] || [];
+      const f = m.find(p => p[0].toLowerCase() === l || String(p[1]).toLowerCase() === l);
+      if(!f) err(line, "\"" + s + "\" isn't one of the choices. Try: " + m.map(p => p[0]).join(", ") + ".");
+      return f[1];
+    }
+    function withArgs(b, c, e){
+      if(e.args.length !== c.args.length){
+        const ex = (py ? c.py : c.js) + "(" + c.args.map(a => a.kind === "num" ? "10" : a.kind === "text" ? "\"Hi\"" : a.map === "snd" ? "\"pop\"" : a.map === "bd" ? "\"Space\"" : a.map === "keys" ? "\"space\"" : a.map === "pen" ? "\"red\"" : a.map === "rot" ? "\"left-right\"" : a.map === "touch" ? "\"edge\"" : "\"hello\"").join(", ") + ")";
+        needArgs(e, c.args.length, ex);
+      }
+      c.args.forEach((a, i) => {
+        const x = e.args[i];
+        if(a.kind === "drop" || a.kind === "field"){ (b.fields = b.fields || {})[a.k] = dropVal(a, x, e.line); }
+        else (b.inputs = b.inputs || {})[a.k] = wrap(x, a.kind);
+      });
+      return b;
+    }
+    // statements
+    function stmts(list, inDef){
+      const out = [];
+      list.forEach((s, i) => {
+        if(s.k === "return"){
+          if(inDef && i === list.length - 1) return;
+          err(s.line, inDef ? "return has to be the last line of the function." : "return can only be used inside a function (def).");
+        }
+        out.push(stmtB(s));
+      });
+      // chain
+      for(let i = out.length - 2; i >= 0; i--) out[i].next = {block: out[i + 1]};
+      return out[0] || null;
+    }
+    function bodyIn(list, inDef){ const f = stmts(list, inDef); return f ? {block:f} : undefined; }
+    function stmtB(s){
+      switch(s.k){
+        case "callstmt": return callStmt(s.call);
+        case "assign": {
+          if(procs[s.name] || byName[lang][s.name]) err(s.line, s.name + " is a command name, so pick another name for your variable.");
+          const v = vid(s.name);
+          if(s.op === "=") return {type:"variables_set", fields:{VAR:{id:v.id}}, inputs:{VALUE:{block:val(s.value)}}};
+          if(!known.has(s.name)) err(s.line, "Make the variable first, like " + (py ? s.name + " = 0" : "let " + s.name + " = 0;"));
+          let d = s.value;
+          if(s.op === "-=") d = d.k === "num" ? {k:"num", v:-d.v} : {k:"un", op:"-", a:d, line:s.line};
+          return {type:"math_change", fields:{VAR:{id:v.id}}, inputs:{DELTA: wrap(d, "num")}};
+        }
+        case "if": {
+          const b = {type:"controls_if", inputs:{}};
+          if(s.branches.length > 1 || s.els) b.extraState = {elseIfCount: s.branches.length - 1, hasElse: !!s.els};
+          s.branches.forEach((br, i) => { b.inputs["IF" + i] = {block: val(br.cond)}; const d = bodyIn(br.body); if(d) b.inputs["DO" + i] = d; });
+          if(s.els){ const d = bodyIn(s.els); if(d) b.inputs.ELSE = d; }
+          return b;
+        }
+        case "while": { const b = {type:"controls_whileUntil", fields:{MODE: s.until ? "UNTIL" : "WHILE"}, inputs:{BOOL:{block: val(s.cond)}}}; const d = bodyIn(s.body); if(d) b.inputs.DO = d; return b; }
+        case "forever": { const b = {type:"ct_forever", inputs:{}}; const d = bodyIn(s.body); if(d) b.inputs.DO = d; return b; }
+        case "repeat": { const b = {type:"controls_repeat_ext", inputs:{TIMES: wrap(s.times, "num")}}; const d = bodyIn(s.body); if(d) b.inputs.DO = d; return b; }
+        case "for": { known.add(s.v); const b = {type:"controls_for", fields:{VAR:{id: vid(s.v).id}}, inputs:{FROM:wrap(s.from, "num"), TO:wrap(s.to, "num"), BY:wrap(s.by, "num")}}; const d = bodyIn(s.body); if(d) b.inputs.DO = d; return b; }
+      }
+      err(s.line, "Blocks can't do that yet.");
+    }
+    function callStmt(e){
+      const n = e.name;
+      if(n === "say"){
+        if(isStage) err(e.line, "The backdrop can't say things. Only sprites can.");
+        if(e.args.length === 1) return {type:"lo_say", inputs:{T: wrap(e.args[0], "text")}};
+        if(e.args.length === 2) return {type:"lo_sayfor", inputs:{T: wrap(e.args[0], "text"), S: wrap(e.args[1], "num")}};
+        needArgs(e, 1, "say(\"Hi\") or say(\"Hi\", 2)");
+      }
+      if(n === "wait_until" || n === "waitUntil"){
+        if(py && n !== "wait_until") unknownCall(e); if(!py && n !== "waitUntil") unknownCall(e);
+        needArgs(e, 1, py ? "wait_until(touching(\"edge\"))" : "await waitUntil(() => touching(\"edge\"));");
+        const c = py ? e.args[0] : (e.args[0].k === "lambda" ? e.args[0].body : err(e.line, "Write it like: await waitUntil(() => touching(\"edge\"));"));
+        return {type:"ct_waituntil", inputs:{C:{block: val(c)}}};
+      }
+      if(procs[n]){
+        const p = procs[n]; if(p.ret) err(e.line, n + "() gives back a value, so use it inside something, like print(" + n + "(...)).");
+        if(e.args.length !== p.params.length) err(e.line, n + "() needs " + p.params.length + " input" + (p.params.length === 1 ? "" : "s") + ".");
+        const inputs = {}; e.args.forEach((a, i) => inputs["ARG" + i] = {block: val(a)});
+        return {type:"procedures_callnoreturn", extraState:{name:p.label, params:p.params.map(x => varId[x] ? varId[x].name : x)}, inputs};
+      }
+      const c = byName[lang][n];
+      if(c && CMDS.includes(c)){ checkStage(c, e); return withArgs({type:c.type}, c, e); }
+      if(c && VALS.includes(c)) err(e.line, n + "() gives back a value, so use it inside something, like print(" + n + "()) or an if.");
+      if(n === (py ? "input" : "ask") || ["float","int","Number","str","String","len","round","random","random.randint","Math.round"].includes(n)) err(e.line, n + "() gives back a value, so use it inside something, like a variable: answer = " + n + "(...)");
+      unknownCall(e);
+    }
+    // build tops
+    const tops = [];
+    for(const it of items){
+      if(it.kind === "var"){ vid(it.name); continue; }
+      if(it.kind === "hat"){
+        const h = hatByName[lang][it.name];
+        if(!h){
+          const other = (py ? hatByName.js : hatByName.py)[it.name];
+          err(it.line, other ? "In " + (py ? "Python" : "JavaScript") + " this is called " + (py ? other.py : other.js) + "." : "I don't know \"" + it.name + "\". Try " + (py ? "@when_run" : "whenRun(async () => { ... });") + ".");
+        }
+        if(h.sprite && isStage) err(it.line, "The backdrop uses " + (py ? "@when_backdrop_clicked" : "whenBackdropClicked") + " instead.");
+        if(h.stage && !isStage) err(it.line, "Sprites use " + (py ? "@when_clicked" : "whenClicked") + " instead.");
+        const b = withArgs({type:h.type}, h, {name: py ? h.py : h.js, args: it.args, line: it.line});
+        const d = bodyIn(it.body); if(d) (b.inputs = b.inputs || {}).DO = d;
+        tops.push(b); continue;
+      }
+      if(it.kind === "def"){
+        const p = procs[it.name];
+        const b = {type: p.ret ? "procedures_defreturn" : "procedures_defnoreturn", fields:{NAME: p.label},
+          extraState:{params: it.params.map(x => ({name: vid(x).name, id: vid(x).id}))}, inputs:{}};
+        const d = bodyIn(it.body, true); if(d) b.inputs.STACK = d;
+        if(p.ret) b.inputs.RETURN = {block: val(it.body[it.body.length - 1].value)};
+        tops.push(b); continue;
+      }
+      if(it.kind === "loose"){ const f = stmts(it.body); if(f) tops.push(f); }
+    }
+    // positions: reuse the old ones in order, then stack below
+    const oldTops = ((old.blocks && old.blocks.blocks) || []).slice().sort((a, b) => (a.y || 0) - (b.y || 0) || (a.x || 0) - (b.x || 0));
+    let y = 24, sameLayout = oldTops.length === tops.length;
+    tops.forEach((b, i) => {
+      if(sameLayout && oldTops[i].type === b.type){ b.x = oldTops[i].x; b.y = oldTops[i].y; }
+      else { sameLayout = false; b.x = 24; b.y = y; }
+      y = (b.y || y) + 40 + 34 * countBlocks(b);
+    });
+    const variables = Object.values(varId).map(v => ({name: v.name, id: v.id}));
+    return {json: tops.length || variables.length ? {blocks:{languageVersion:0, blocks:tops}, variables} : {}, relayout: !sameLayout};
+  }
+  function countBlocks(b){ let n = 0; const walk = x => { while(x){ n++; Object.values(x.inputs || {}).forEach(i => { if(i.block && (i.block.next !== undefined || /^(ct_|controls_|mo_|lo_|so_|pe_|ev_|variables_set|math_change|text_print|procedures_call)/.test(i.block.type))) walk(i.block); }); x = x.next && x.next.block; } }; walk(b); return n; }
+
+  function parse(text, lang, opts){
+    const items = lang === "py" ? parsePy(text) : parseJs(text);
+    return toBlocks(items, lang, opts || {});
+  }
+  return {configure, print, parse, HATS, CMDS, VALS};
+})();
 
 /* =====================================================================
    SPRITE ART (original drawings, 100x100, two costumes each)
@@ -1404,165 +2356,97 @@ function cancelAsk(){ $("#askRow").hidden = true; if(askResolve){ const r = askR
 /* =====================================================================
    TEXT EDITORS (Python / JavaScript)
    ===================================================================== */
-const EXAMPLES = {
-  python: [
-`# Sprout walks and bounces! Press ▶ Run.
-say("Hi! I'm Sprout 🌱", 2)
-while True:
-    move(4)
-    bounce()
-    next_costume()
-    wait(0.1)
-`,
-`# Click the stage, then use the arrow keys to move Sprout!
-backdrop("Space")
-while True:
-    if key_pressed("right"):
-        change_x(5)
-    if key_pressed("left"):
-        change_x(-5)
-    if key_pressed("up"):
-        change_y(5)
-    if key_pressed("down"):
-        change_y(-5)
-    wait(0.02)
-`,
-`# Rainbow star drawing
-erase_all()
-go_to(-60, 40)
-pen_size(5)
-pen_color("rainbow")
-pen_down()
-for side in range(5):
-    move(140)
-    turn(144)
-    wait(0.3)
-pen_up()
-say("Ta-da! ⭐", 2)
-`,
-`# Talk to the computer
-name = input("What's your name? ")
-say("Hi " + name + "! 👋", 3)
-print("Nice to meet you,", name)
-`,
-`# Turtle drawing (draws in the small box by the output)
-import turtle
-
-t = turtle.Turtle()
-t.color("green")
-for side in range(5):
-    t.forward(100)
-    t.right(144)
-`],
-  js: [
-`// Sprout walks and bounces! Press ▶ Run.
-await say("Hi! I'm Sprout 🌱", 2);
-while (true) {
-  move(4);
-  bounce();
-  nextCostume();
-  await wait(0.1);
-}
-`,
-`// Click the stage, then use the arrow keys to move Sprout!
-backdrop("Space");
-while (true) {
-  if (keyPressed("right")) changeX(5);
-  if (keyPressed("left")) changeX(-5);
-  if (keyPressed("up")) changeY(5);
-  if (keyPressed("down")) changeY(-5);
-  await wait(0.02);
-}
-`,
-`// Rainbow star drawing
-eraseAll();
-goTo(-60, 40);
-penSize(5);
-penColor("rainbow");
-penDown();
-for (let side = 0; side < 5; side++) {
-  move(140);
-  turn(144);
-  await wait(0.3);
-}
-penUp();
-await say("Ta-da! ⭐", 2);
-`,
-`// Talk to the computer
-let name = await ask("What's your name?");
-await say("Hi " + name + "! 👋", 3);
-print("Nice to meet you, " + name);
-`]
-};
-const ex = {python:-1, js:-1};
 const CHEATS = {
-python:`THE SPRITE YOU PICKED
-move(10)          turn(15)         turn_left(15)
-go_to(0, 0)       go_to_random()   glide(1, 100, 50)
-point(90)         bounce()
-change_x(10)      change_y(10)     set_x(0)    set_y(0)
-get_x()   get_y()   get_direction()   get_size()
-say("Hi!")        say("Hi!", 2)
-next_costume()    costume(2)
-set_size(150)     change_size(10)
-change_color(25)  set_ghost(50)    show()   hide()
-touching("edge")  touching("mouse")   touching("Robot")
-pen_down()  pen_up()  pen_color("red")  pen_size(5)  stamp()
+python:`EACH SPRITE'S CODE STARTS WITH A "WHEN"
+@when_run                 @when_clicked
+@when_key("space")        @when_message("hello")
+@when_backdrop_clicked    (for the Backdrop)
+def on_start():
+    move(10)
 
-THE STAGE
-wait(1)              backdrop("Space")   next_backdrop()
-play_sound("pop")    erase_all()
-key_pressed("space") mouse_x()  mouse_y()
+MOTION
+move(10)   turn(15)   turn_left(15)   point(90)
+go_to(0, 0)   go_to_random()   glide(1, 100, 50)
+change_x(10)  change_y(10)  set_x(0)  set_y(0)
+bounce()   rotation_style("left-right")
+get_x()   get_y()   get_direction()
 
-ANOTHER SPRITE
-sprite("Robot").move(10)
+LOOKS
+say("Hi!")   say("Hi!", 2)   next_costume()   costume(2)
+change_size(10)   set_size(150)   get_size()
+change_color(25)   set_ghost(50)   clear_effects()
+show()   hide()   go_to_front()
+backdrop("Space")   next_backdrop()
 
-TEXT
-print("shows text below the stage")
-input("asks a question")
+SOUND        play_sound("pop")   play_sound_until_done("tada")
+CONTROL      wait(1)   while True:   for _ in range(10):
+             for i in range(1, 11):   if / elif / else
+             while x < 5:   wait_until(touching("edge"))
+             stop_all()   send_message("hello")
+SENSING      touching("edge")   touching("mouse")   touching("Robot")
+             key_pressed("space")   mouse_x()   mouse_y()
+             timer()   reset_timer()   input("What's your name?")
+PEN          pen_down()   pen_up()   pen_color("red")   pen_size(5)
+             stamp()   erase_all()
+MATH         + - * / ** %   random.randint(1, 10)   round(x)
+TEXT         print("Hi")   "Score: " + str(score)   len(name)
+VARIABLES    score = 0 (at the top)   score = 5   score += 1
+MY BLOCKS    def jump(height):   jump(30)   return x
 
-Pen colors: green red blue purple orange yellow pink black white rainbow
+Every variable starts at 0. Comments (#) aren't kept as blocks.
+Pen colors: green red blue purple orange yellow black white rainbow
 Sounds: pop boing ding drum zap tada
 Backdrops: Blank Garden "XY Grid" Space Ocean Sunset "Night Town"`,
-js:`THE SPRITE YOU PICKED
-move(10)          turn(15)         turnLeft(15)
-goTo(0, 0)        goToRandom()     await glide(1, 100, 50)
-point(90)         bounce()
-changeX(10)       changeY(10)      setX(0)     setY(0)
-getX()   getY()   getDirection()   getSize()
-say("Hi!")        await say("Hi!", 2)
-nextCostume()     costume(2)
-setSize(150)      changeSize(10)
-changeColor(25)   setGhost(50)     show()   hide()
-touching("edge")  touching("mouse")   touching("Robot")
-penDown()  penUp()  penColor("red")  penSize(5)  stamp()
+js:`EACH SPRITE'S CODE STARTS WITH A "WHEN"
+whenRun(async () => { ... });
+whenClicked(async () => { ... });
+whenKey("space", async () => { ... });
+whenMessage("hello", async () => { ... });
+whenBackdropClicked(async () => { ... });   (for the Backdrop)
 
-THE STAGE
-await wait(1)        backdrop("Space")   nextBackdrop()
-playSound("pop")     eraseAll()
-keyPressed("space")  mouseX()  mouseY()
+MOTION
+move(10);   turn(15);   turnLeft(15);   point(90);
+goTo(0, 0);   goToRandom();   await glide(1, 100, 50);
+changeX(10);  changeY(10);  setX(0);  setY(0);
+bounce();   rotationStyle("left-right");
+getX()   getY()   getDirection()
 
-ANOTHER SPRITE
-sprite("Robot").move(10)
+LOOKS
+say("Hi!");   await say("Hi!", 2);   nextCostume();   costume(2);
+changeSize(10);   setSize(150);   getSize()
+changeColor(25);   setGhost(50);   clearEffects();
+show();   hide();   goToFront();
+backdrop("Space");   nextBackdrop();
 
-TEXT
-print("shows text below the stage")
-await ask("asks a question")
+SOUND        playSound("pop");   await playSoundUntilDone("tada");
+CONTROL      await wait(1);   while (true) { }
+             for (let count = 0; count < 10; count++) { }
+             for (let i = 1; i <= 10; i++) { }   if / else if / else
+             while (x < 5) { }   await waitUntil(() => touching("edge"));
+             stopAll();   sendMessage("hello");
+SENSING      touching("edge")   touching("mouse")   touching("Robot")
+             keyPressed("space")   mouseX()   mouseY()
+             timer()   resetTimer();   await ask("What's your name?")
+PEN          penDown();   penUp();   penColor("red");   penSize(5);
+             stamp();   eraseAll();
+MATH         + - * / ** %   random(1, 10)   Math.round(x)
+TEXT         print("Hi");   "Score: " + String(score)   String(name).length
+VARIABLES    let score = 0; (at the top)   score = 5;   score += 1;
+MY BLOCKS    async function jump(height) { }   await jump(30);   return x;
 
-Remember "await" before wait, glide and say with seconds,
-or your loop will run too fast to see!
-Pen colors: green red blue purple orange yellow pink black white rainbow
+Every variable starts at 0. Comments (//) aren't kept as blocks.
+Pen colors: green red blue purple orange yellow black white rainbow
 Sounds: pop boing ding drum zap tada
 Backdrops: Blank Garden "XY Grid" Space Ocean Sunset "Night Town"`
 };
 function makeCM(id, cmMode, key){
   const cm = CodeMirror($("#pane-"+id), {
     value: "",
-    placeholder: id === "python" ? "Type Python here… open 📖 Commands to see what your sprite can do!" : "Type JavaScript here… open 📖 Commands to see what your sprite can do!",
+    placeholder: id === "python" ? "No code yet. Start with:  @when_run  then  def on_start():" : "No code yet. Start with:  whenRun(async () => { });",
     mode: cmMode, lineNumbers:true, indentUnit: id==="python"?4:2, tabSize:4, indentWithTabs:false, lineWrapping:true,
     extraKeys:{Tab: c => c.somethingSelected() ? c.indentSelection("add") : c.replaceSelection(id==="python"?"    ":"  ","end"), "Ctrl-Enter": run, "Cmd-Enter": run}
   });
-  cm.on("change", () => { clearErrLine(); markDirty(); });
+  cm.on("change", () => onTextChange());
   return cm;
 }
 let cmPy = null, cmJs = null;
@@ -1586,6 +2470,7 @@ let ws = null, JS = null, PY = null, buildToolbox = null, toolboxIsStage = false
 const KEYS = [["space","space"],["up arrow","up"],["down arrow","down"],["left arrow","left"],["right arrow","right"],["any key","any"]]
   .concat("abcdefghijklmnopqrstuvwxyz0123456789".split("").map(k => [k,k]));
 const SOUND_OPTS = [["pop","pop"],["boing","boing"],["ding","ding"],["drum","drum"],["zap","zap"],["ta-da!","tada"]];
+CodeSync.configure({backdrops: Object.keys(BACKDROPS).map(k => [BACKDROPS[k].name, k]), keys: KEYS.map(k => [k[1], k[1]]), sounds: SOUND_OPTS.map(x => [x[1], x[1]])});
 const BD_OPTS = () => Object.keys(BACKDROPS).map(k => [BACKDROPS[k].name, k]);
 const PEN_OPTS = [["green","#2b9348"],["red","#e63946"],["blue","#3a86ff"],["purple","#9b5de5"],["orange","#fb8500"],["yellow","#ffd60a"],["black","#222222"],["white","#ffffff"],["rainbow 🌈","rainbow"]];
 const touchOpts = () => [["edge","edge"],["mouse pointer","mouse"]].concat(sprites.map(s => [s.name, s.name]));
@@ -1811,14 +2696,19 @@ function isDark(){
   if(t) return t === "dark";
   return window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches;
 }
-function saveWs(){ const sp = selectedId === "stage" ? stageObj : sprites.find(s => s.id === selectedId); if(sp && ws) sp.blocks = Blockly.serialization.workspaces.save(ws); }
+function saveWs(){
+  if(mode !== "blocks") return;   // in the Python/JavaScript tabs the typed code (not the hidden workspace) is in charge
+  const sp = selectedId === "stage" ? stageObj : sprites.find(s => s.id === selectedId); if(sp && ws) sp.blocks = Blockly.serialization.workspaces.save(ws);
+}
 function loadWs(sp){
   if(!ws) return;
   const wantStage = !!sp.isStage;
   if(wantStage !== toolboxIsStage){ ws.updateToolbox(buildToolbox(wantStage)); toolboxIsStage = wantStage; }
   ws.clear();
   try{ Blockly.serialization.workspaces.load(sp.blocks || {}, ws); }catch(e){ console.warn(e); }
+  if(sp._relayout && mode === "blocks"){ try{ ws.cleanUp(); }catch(e){} delete sp._relayout; sp.blocks = Blockly.serialization.workspaces.save(ws); }
   ws.scroll(0,0);
+  if(mode !== "blocks") showTextFor(sp);
 }
 function genCode(w, gen){
   gen.init(w);
@@ -1829,6 +2719,8 @@ function genCode(w, gen){
   }
   code = gen.finish(code);
   if(gen === JS){
+    // every variable starts at 0, the same as the Python and JavaScript tabs show
+    code = code.replace(/^var ([^;=\n]+);$/m, (m, list) => "var " + list.split(",").map(v => v.trim() + " = 0").join(", ") + ";");
     const names = [...code.matchAll(/^function (\w+)\(/gm)].map(m => m[1]);
     code = code.replace(/^function (\w+)\(/gm, "async function $1(");
     names.forEach(nm => { code = code.replace(new RegExp("(?<!function )(?<![\\w.$])" + nm + "\\(", "g"), "await " + nm + "("); });
@@ -1836,7 +2728,7 @@ function genCode(w, gen){
   return code;
 }
 function spriteCode(sp, gen){
-  if(sp.id === selectedId && ws) return genCode(ws, gen);
+  if(sp.id === selectedId && ws && mode === "blocks") return genCode(ws, gen);
   const hw = new Blockly.Workspace();
   try{ Blockly.serialization.workspaces.load(sp.blocks || {}, hw); }catch(e){}
   const code = genCode(hw, gen); hw.dispose(); return code;
@@ -1848,12 +2740,13 @@ function renderPeek(){
   if(mode !== "blocks"){
     $("#peekTitle").textContent = "📖 Stage commands for " + (mode === "python" ? "Python" : "JavaScript");
     $("#peekCode").textContent = CHEATS[mode];
-    $("#peekNote").textContent = "These control the sprite you picked under the stage. Mix them with loops, ifs and variables!";
+    $("#peekNote").textContent = "Each sprite and the Backdrop has its own code. Pick one under the stage to see and change its code.";
     return;
   }
-  $("#peekNote").textContent = "This is what your blocks look like as typed code. Sprite blocks only work on the Stage.";
+  $("#peekNote").textContent = "This is the same code as your blocks. Open the 🐍 Python or ⚡ JavaScript tab to change it by typing.";
   if(!ws) return;
-  const code = genCode(ws, peekLang === "python" ? PY : JS);
+  saveWs();
+  let code = ""; try{ code = CodeSync.print(target().blocks || {}, peekLang === "python" ? "py" : "js", {name: target().name}).text; }catch(e){}
   $("#peekTitle").textContent = target().name + "'s blocks as " + (peekLang === "python" ? "Python" : "JavaScript");
   $("#peekCode").textContent = code.trim() || "(No blocks inside a \"when\" block yet!)";
   $("#peekLang").textContent = peekLang === "python" ? "Show JavaScript" : "Show Python";
@@ -2020,18 +2913,19 @@ function renderSpriteList(){
   const st = document.createElement("button"); st.className = "tile stage-tile"; st.title = "Code the backdrop"; st.setAttribute("aria-pressed", String(selectedId === "stage"));
   const im = document.createElement("img"); im.alt = ""; im.src = backdropThumb(backdropName); st.appendChild(im);
   const sn = document.createElement("span"); sn.className = "nm"; sn.textContent = "Backdrop"; st.appendChild(sn);
-  st.onclick = () => mode === "blocks" ? selectSprite("stage") : openLib("backdrops"); list.appendChild(st);
+  st.onclick = () => selectSprite("stage"); list.appendChild(st);
   const isStage = selectedId === "stage", sp = target();
   $("#spriteName").readOnly = isStage;
   if(document.activeElement !== $("#spriteName") || isStage) $("#spriteName").value = sp.name;
   $("#showBtn").hidden = isStage; $("#delBtn").hidden = isStage; $("#bdBtn").hidden = !isStage; $("#paintBtn").hidden = isStage;
   $("#showBtn").textContent = sel().visible ? "👁 Hide" : "👁 Show";
-  $("#who").textContent = mode === "blocks" ? sp.name + ":" : "Controls " + sel().name + ":";
+  $("#who").textContent = mode === "blocks" ? sp.name + ":" : sp.name + "'s code:";
   $("#hint").textContent = mode === "blocks" ? (isStage ? "The backdrop can change, play sounds and listen, but it can't move." : HINTS.blocks) : HINTS[mode];
   updateStat();
 }
 function selectSprite(id){
   if(id === selectedId){ renderSpriteList(); return; }
+  if(!textGuard()) return;
   saveWs(); selectedId = id; loadWs(target());
   renderSpriteList(); if(!$("#peek").hidden) renderPeek(); saveProject();
 }
@@ -2430,11 +3324,14 @@ function stopProject(){
 let mode = "blocks";
 const HINTS = {
   blocks:"Snap blocks under a yellow \"when\" block, then press ▶ Run.",
-  python:"Your code moves the sprite you pick under the stage.",
-  js:"Your code moves the sprite you pick under the stage."
+  python:"Same code as your blocks. Type here and the blocks change too!",
+  js:"Same code as your blocks. Type here and the blocks change too!"
 };
-function setMode(m){
+function setMode(m, force){
+  if(m !== mode && !force && !textGuard()) return false;
   if(running) stopRun();
+  if(mode === "blocks") saveWs();
+  if(force){ textDirty = false; textBad = null; }
   mode = m;
   document.querySelectorAll(".tabs .tab[data-mode]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.mode === m)));
   ["blocks","python","js"].forEach(k => $("#pane-"+k).hidden = k !== m);
@@ -2443,12 +3340,13 @@ function setMode(m){
   $("#peekBtn").textContent = m === "blocks" ? "👀 Peek at the code" : "📖 Commands";
   $("#peekLang").hidden = m !== "blocks";
   $("#peek").hidden = true;
-  if(m !== "blocks" && selectedId === "stage") selectSprite(sprites[0].id);
+  $("#codeStatus").hidden = m === "blocks";
+  if(m === "blocks"){ if(ws) loadWs(target()); } else showTextFor(target());
   $("#hint").textContent = HINTS[m];
   renderSpriteList();
   store.set("mode", m);
   requestAnimationFrame(() => {
-    if(m === "blocks" && ws) Blockly.svgResize(ws);
+    if(m === "blocks" && ws){ Blockly.svgResize(ws); const sp = target(); if(sp._relayout) loadWs(sp); }
     if(m === "python" && cmPy) cmPy.refresh();
     if(m === "js" && cmJs) cmJs.refresh();
   });
@@ -2464,27 +3362,78 @@ function twoTap(btn, label, action){
 }
 function resetProject(p){
   if(running) stopRun();
+  textDirty = false; textBad = null;
   sprites = p.sprites; backdropName = p.backdrop; stageObj.blocks = p.stageBlocks || {}; selectedId = sprites[0].id;
   pctx.clearRect(0, 0, 480, 360);
   loadWs(sprites[0]); renderSpriteList(); saveProject();
 }
-twoTap($("#exampleBtn"), "✨ Example", () => {
-  if(mode === "blocks"){ resetProject(demoProject()); return; }
-  if(running) stopRun();
-  const list = EXAMPLES[mode]; ex[mode] = (ex[mode] + 1) % list.length;
-  (mode === "python" ? cmPy : cmJs).setValue(list[ex[mode]]);
-});
-twoTap($("#newBtn"), "🧹 Start fresh", () => {
-  if(mode === "blocks"){ resetProject(blankProject()); return; }
-  if(running) stopRun();
-  (mode === "python" ? cmPy : cmJs).setValue("");
-});
+twoTap($("#exampleBtn"), "✨ Example", () => resetProject(demoProject()));
+twoTap($("#newBtn"), "🧹 Start fresh", () => resetProject(blankProject()));
+
+/* ---- keeping the typed code and the blocks in step ---- */
+let textDirty = false, textTimer = null, textBad = null, textSuppress = 0, textFor = null;
+const activeCM = () => mode === "python" ? cmPy : mode === "js" ? cmJs : null;
+const langOf = () => mode === "python" ? "py" : "js";
+const langName = () => mode === "python" ? "Python" : "JavaScript";
+function syncOpts(sp){ return {isStage: !!sp.isStage, name: sp.name, spriteNames: sprites.map(s => s.name), oldJson: sp.blocks || {}}; }
+function setCodeStatus(kind, msg){
+  const e = $("#codeStatus"); e.className = "code-status " + kind; $("#codeStatusMsg").textContent = msg;
+  $("#codeDiscard").hidden = kind !== "err"; e.hidden = mode === "blocks";
+}
+function rescueText(){
+  const cm = activeCM(); if(!cm || !textFor) return;
+  outLine("📝 Your " + langName() + " for " + textFor.name + " had a mistake, so its blocks stayed the same. Here's what you typed, so it isn't lost:\n" + cm.getValue(), "s");
+  textDirty = false; textBad = null;
+}
+function showTextFor(sp){
+  const cm = activeCM(); if(!cm || !sp) return;
+  if(textDirty && textFor && !commitText()) rescueText();
+  let res; try{ res = CodeSync.print(sp.blocks || {}, langOf(), syncOpts(sp)); }catch(e){ console.warn(e); res = {text:"", unsupported:["?"]}; }
+  textSuppress++; cm.setValue(res.text); cm.clearHistory(); textSuppress--;
+  textFor = sp; textDirty = false; textBad = null; clearErrLine();
+  if(res.unsupported.length){ cm.setOption("readOnly", true); setCodeStatus("warn", "🔒 " + sp.name + " uses a block that can't be typed yet. Change it in 🧩 Blocks."); }
+  else { cm.setOption("readOnly", false); setCodeStatus("ok", "✅ This is " + sp.name + "'s code, the same as its blocks. Type here and the blocks change too!"); }
+}
+function onTextChange(){
+  if(textSuppress || mode === "blocks") return;
+  clearErrLine(); textDirty = true; clearTimeout(textTimer);
+  setCodeStatus("busy", "✏️ Typing… your blocks will update when you pause.");
+  textTimer = setTimeout(() => commitText(), 700);
+}
+function commitText(){
+  clearTimeout(textTimer);
+  if(mode === "blocks" || !textDirty || !textFor) return true;
+  const cm = activeCM(), sp = textFor;
+  try{
+    const r = CodeSync.parse(cm.getValue(), langOf(), syncOpts(sp));
+    sp.blocks = r.json; if(r.relayout) sp._relayout = true;
+    textDirty = false; textBad = null; clearErrLine();
+    setCodeStatus("ok", "✅ " + sp.name + "'s blocks now match your " + langName() + "!");
+    if(!$("#peek").hidden) renderPeek();
+    saveProject();
+    return true;
+  }catch(e){
+    if(!e.kidMsg){ console.warn(e); e.kidMsg = "Something here can't become blocks."; }
+    textBad = {line: e.line, msg: e.kidMsg};
+    lastError = langName() + " line " + (e.line || "?") + ": " + e.kidMsg;
+    markErrLine(cm, e.line);
+    setCodeStatus("err", "⚠️ Line " + (e.line || "?") + ": " + e.kidMsg + " (Your blocks keep the last working version.)");
+    return false;
+  }
+}
+function textGuard(){
+  if(mode === "blocks" || commitText()) return true;
+  const bar = $("#codeStatus"); bar.animate && bar.animate([{transform:"translateX(-6px)"},{transform:"translateX(6px)"},{transform:"none"}], {duration:240});
+  setStatus("Fix line " + (textBad && textBad.line || "?") + " first, or press ↩ Undo my typing.");
+  return false;
+}
+$("#codeDiscard").onclick = () => { textDirty = false; textBad = null; showTextFor(textFor || target()); };
 
 let running = false, stopFlag = false, worker = null, watchdog = null, lastMsgAt = 0;
 function setRunning(r){
   running = r;
-  $("#runBtn").disabled = r && mode !== "blocks"; $("#stopBtn").disabled = !r; $("#ppStop").disabled = !r;
-  $("#runBtn").textContent = (r && mode === "blocks") ? "↻ Restart" : "▶ Run";
+  $("#runBtn").disabled = false; $("#stopBtn").disabled = !r; $("#ppStop").disabled = !r;
+  $("#runBtn").textContent = r ? "↻ Restart" : "▶ Run";
   if(!r){ cancelAsk(); clearInterval(watchdog); }
 }
 function friendly(name){
@@ -2513,247 +3462,18 @@ function stopRun(note){
   setStatus("Stopped.");
   setRunning(false);
 }
-$("#stopBtn").onclick = () => stopRun(mode === "blocks" ? null : "You stopped the program.");
+$("#stopBtn").onclick = () => stopRun(null);
 $("#runBtn").onclick = run;
 function run(){
-  if(running && mode !== "blocks") return;
+  if(mode !== "blocks" && !commitText()){
+    outLine("😬 Your " + langName() + " has a mistake on line " + (textBad.line || "?") + ":\n   " + textBad.msg + "\n   Fix it, then press ▶ Run. Tip: ask Sprout to explain it!", "e");
+    setStatus("Fix line " + (textBad.line || "?") + " first."); return;
+  }
   lastError = ""; lastOutput = [];
   outEl.textContent = ""; lineCount = 0;
-  if(mode === "python") runPython(cmPy ? cmPy.getValue() : "");
-  else if(mode === "js") runJS(cmJs ? cmJs.getValue() : "", cmJs);
-  else if(ws) runBlocks();
+  if(ws) runBlocks();
 }
 
-/* ---- JavaScript runs in a Web Worker with its own copy of the sprites ---- */
-const WORKER_SRC = `
-const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-let pending = null, S = [], BD = [], bd = 'plain', mouse = {x:0, y:0}, keys = new Set(), ops = [], last = 0, hue = 0;
-const fmt = v => typeof v === 'string' ? v : (v === undefined ? 'undefined' : (()=>{ try { return JSON.stringify(v); } catch(e) { return String(v); } })());
-const print = (...a) => postMessage({t:'out', s:a.map(fmt).join(' ')});
-const ask = (q='') => { flush(true); postMessage({t:'ask', q:String(q)}); return new Promise(r => pending = r); };
-const kidConsole = {log:print, info:print, warn:print, error:print};
-const num = v => +v || 0, clamp = (v, m) => Math.max(-m, Math.min(m, v));
-const norm = d => { d = ((d + 180) % 360 + 360) % 360 - 180; return d === -180 ? 180 : d; };
-const rad = s => 80 * s.size / 100 * .42;
-function flush(force){
-  const n = Date.now(); if(!force && n - last < 16) return; last = n;
-  postMessage({t:'state', backdrop:bd, ops, sprites:S.map(s => ({id:s.id, x:s.x, y:s.y, dir:s.dir, size:s.size, costume:s.costume, visible:s.visible, say:s.say, color:s.color, ghost:s.ghost}))});
-  ops = [];
-}
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-async function wait(sec){ flush(true); await sleep(Math.max(0, num(sec) * 1000)); }
-function moveTo(s, x, y){
-  x = clamp(num(x), 240); y = clamp(num(y), 180);
-  if(s.pen){
-    if(s.penColor === 'rainbow'){ const n = Math.max(1, Math.ceil(Math.hypot(x - s.x, y - s.y) / 6));
-      for(let i = 0; i < n; i++){ hue = (hue + 4) % 360; ops.push(['l', s.x + (x - s.x) * i / n, s.y + (y - s.y) * i / n, s.x + (x - s.x) * (i + 1) / n, s.y + (y - s.y) * (i + 1) / n, 'hsl(' + hue + ',90%,55%)', s.penSize]); } }
-    else ops.push(['l', s.x, s.y, x, y, s.penColor, s.penSize]); }
-  s.x = x; s.y = y; flush();
-}
-const PENS = {green:'#2b9348', red:'#e63946', blue:'#3a86ff', purple:'#9b5de5', orange:'#fb8500', yellow:'#ffd60a', black:'#222222', white:'#ffffff', pink:'#ff6fb5'};
-function bdKey(n){ const l = String(n).toLowerCase(); const f = BD.find(b => b[0] === l || b[1].toLowerCase() === l); if(!f) throw new Error('There is no backdrop called "' + n + '". Try one of these: ' + BD.map(b => b[1]).join(', ')); return f[0]; }
-function find(name){ const f = S.find(s => s.name.toLowerCase() === String(name).toLowerCase()); if(!f) throw new ReferenceError('There is no sprite called "' + name + '". Check the name under the stage.'); return f; }
-function opsFor(s){ return {
-  move(n){ const r = s.dir * Math.PI / 180; moveTo(s, s.x + num(n) * Math.sin(r), s.y + num(n) * Math.cos(r)); },
-  turn(d){ s.dir = norm(s.dir + num(d)); flush(); },
-  turnLeft(d){ s.dir = norm(s.dir - num(d)); flush(); },
-  goTo(x, y){ moveTo(s, x, y); },
-  goToRandom(){ moveTo(s, Math.random() * 440 - 220, Math.random() * 320 - 160); },
-  async glide(sec, x, y){ sec = num(sec); x = clamp(num(x), 240); y = clamp(num(y), 180); const x0 = s.x, y0 = s.y, t0 = Date.now();
-    while(true){ const k = sec <= 0 ? 1 : Math.min(1, (Date.now() - t0) / (sec * 1000)); moveTo(s, x0 + (x - x0) * k, y0 + (y - y0) * k); if(k >= 1) break; await wait(1/60); } },
-  point(d){ s.dir = norm(num(d)); flush(); },
-  changeX(n){ moveTo(s, s.x + num(n), s.y); }, changeY(n){ moveTo(s, s.x, s.y + num(n)); },
-  setX(n){ moveTo(s, n, s.y); }, setY(n){ moveTo(s, s.x, n); },
-  bounce(){ const r = rad(s);
-    if(s.x + r > 240){ s.dir = norm(-s.dir); s.x = 240 - r; } else if(s.x - r < -240){ s.dir = norm(-s.dir); s.x = -240 + r; }
-    if(s.y + r > 180){ s.dir = norm(180 - s.dir); s.y = 180 - r; } else if(s.y - r < -180){ s.dir = norm(180 - s.dir); s.y = -180 + r; }
-    flush(); },
-  getX(){ return Math.round(s.x); }, getY(){ return Math.round(s.y); }, getDirection(){ return Math.round(s.dir); }, getSize(){ return Math.round(s.size); },
-  say(t, sec){ s.say = (t === '' || t == null) ? null : String(t); flush(true);
-    if(sec != null){ const mine = s.say; return wait(sec).then(() => { if(s.say === mine){ s.say = null; flush(true); } }); } },
-  nextCostume(){ s.costume = (s.costume + 1) % s.n; flush(); },
-  costume(n){ s.costume = (((Math.round(num(n)) - 1) % s.n) + s.n) % s.n; flush(); },
-  setSize(n){ s.size = Math.max(5, Math.min(500, num(n))); flush(); },
-  changeSize(n){ s.size = Math.max(5, Math.min(500, s.size + num(n))); flush(); },
-  changeColor(n){ s.color = (s.color + num(n)) % 200; flush(); },
-  setGhost(n){ s.ghost = Math.max(0, Math.min(100, num(n))); flush(); },
-  show(){ s.visible = true; flush(); }, hide(){ s.visible = false; flush(); },
-  touching(t){ const r = rad(s); if(!s.visible) return false; t = String(t).toLowerCase();
-    if(t === 'edge') return Math.abs(s.x) + r >= 240 || Math.abs(s.y) + r >= 180;
-    if(t === 'mouse' || t === 'mouse pointer' || t === 'mouse-pointer') return Math.hypot(mouse.x - s.x, mouse.y - s.y) < r;
-    return S.some(o => o !== s && o.visible && o.name.toLowerCase() === t && Math.hypot(o.x - s.x, o.y - s.y) < r + rad(o)); },
-  penDown(){ s.pen = true; ops.push(['l', s.x, s.y, s.x, s.y, s.penColor === 'rainbow' ? 'hsl(' + hue + ',90%,55%)' : s.penColor, s.penSize]); flush(); },
-  penUp(){ s.pen = false; },
-  penColor(c){ c = String(c); s.penColor = PENS[c.toLowerCase()] || (c.toLowerCase() === 'rainbow' ? 'rainbow' : c); },
-  penSize(n){ s.penSize = Math.max(1, Math.min(60, num(n))); },
-  stamp(){ ops.push(['s', s.id, s.x, s.y, s.dir, s.size, s.costume, s.color, s.ghost]); flush(); }
-}; }
-const G = {
-  wait,
-  backdrop(n){ bd = bdKey(n); flush(true); },
-  nextBackdrop(){ const i = BD.findIndex(b => b[0] === bd); bd = BD[(i + 1) % BD.length][0]; flush(true); },
-  playSound(n){ postMessage({t:'sound', name:String(n).toLowerCase().replace('ta-da', 'tada').replace('!', '')}); },
-  keyPressed(k){ k = String(k).toLowerCase().replace('arrow', '').trim(); return k === 'any' ? keys.size > 0 : keys.has(k); },
-  mouseX(){ return mouse.x; }, mouseY(){ return mouse.y; },
-  eraseAll(){ ops.push(['c']); flush(true); },
-  sprite(name){ return opsFor(find(name)); }
-};
-onmessage = async (e) => {
-  const m = e.data;
-  if (m.t === 'answer') { const r = pending; pending = null; if (r) r(m.v); return; }
-  if (m.t === 'input') { mouse = m.mouse; keys = new Set(m.keys); return; }
-  if (m.t !== 'run') return;
-  S = m.sprites; BD = m.backdrops; bd = m.backdrop; mouse = m.mouse; keys = new Set(m.keys);
-  const me = S.find(s => s.id === m.me) || S[0];
-  const mine = opsFor(me);
-  const names = ['print','ask','console','alert','prompt'].concat(Object.keys(mine), Object.keys(G));
-  const vals = [print, ask, kidConsole, print, ask].concat(Object.values(mine), Object.values(G));
-  let fn;
-  try { fn = new AsyncFunction(...names, m.code); }
-  catch (err) { postMessage({t:'fail', name:err.name, msg:err.message, line:null}); return; }
-  try { await fn(...vals); flush(true); postMessage({t:'done'}); }
-  catch (err) {
-    flush(true);
-    const st = String(err && err.stack || '');
-    const mm = st.match(/(?:<anonymous>|anonymous):(\\d+):\\d+/);
-    postMessage({t:'fail', name:(err && err.name) || 'Error', msg:(err && err.message) || String(err), line: mm ? (+mm[1] - 2) : null});
-  }
-};`;
-let workerUrl = null;
-function freshLooks(){ for(const s of sprites){ s.say = null; s.color = 0; s.ghost = 0; s.pen = false; } stageObj.color = 0; }
-function applyPenOps(list){
-  for(const o of list){
-    if(o[0] === "l"){ pctx.strokeStyle = o[5]; pctx.fillStyle = o[5]; pctx.lineWidth = o[6];
-      if(o[1] === o[3] && o[2] === o[4]){ pctx.beginPath(); pctx.arc(240 + o[1], 180 - o[2], o[6] / 2, 0, Math.PI * 2); pctx.fill(); }
-      else { pctx.beginPath(); pctx.moveTo(240 + o[1], 180 - o[2]); pctx.lineTo(240 + o[3], 180 - o[4]); pctx.stroke(); } }
-    else if(o[0] === "c") pctx.clearRect(0, 0, 480, 360);
-    else if(o[0] === "s"){ const sp = sprites.find(s => s.id === o[1]); if(sp) drawSprite(pctx, Object.assign({}, sp, {x:o[2], y:o[3], dir:o[4], size:o[5], costume:o[6], color:o[7], ghost:o[8]})); }
-  }
-}
-function runJS(code, cm){
-  clearErrLine();
-  if(!code.trim()){ outLine("Nothing to run yet! Type some code first. Open 📖 Commands for ideas. 🙂", "s"); return; }
-  stopFlag = false; ensureAudio(); freshLooks(); runGen++;
-  setRunning(true); setStatus("Running… click the stage to use your keys.");
-  try{
-    workerUrl = workerUrl || URL.createObjectURL(new Blob([WORKER_SRC], {type:"text/javascript"}));
-    worker = new Worker(workerUrl);
-  }catch(e){ showError("Error", "Your browser couldn't start the code runner.", null); setRunning(false); return; }
-  lastMsgAt = Date.now();
-  const me = sel();
-  worker.onmessage = e => {
-    const m = e.data; lastMsgAt = Date.now();
-    if(m.t === "state"){
-      for(const st of m.sprites){ const sp = sprites.find(s => s.id === st.id); if(sp) Object.assign(sp, st); }
-      if(m.backdrop !== backdropName && BACKDROPS[m.backdrop]){ backdropName = m.backdrop; renderSpriteList(); }
-      if(m.ops.length) applyPenOps(m.ops);
-    }
-    else if(m.t === "sound") playSoundNamed(m.name);
-    else if(m.t === "out") outLine(m.s);
-    else if(m.t === "ask") askUser(m.q, v => { lastMsgAt = Date.now(); worker && worker.postMessage({t:"answer", v}); });
-    else if(m.t === "done"){ setStatus("Done! 🎉"); worker.terminate(); worker = null; setRunning(false); saveProject(); }
-    else if(m.t === "fail"){ showError(m.name, m.msg, m.line, cm); worker.terminate(); worker = null; setRunning(false); saveProject(); }
-  };
-  worker.onerror = e => { e.preventDefault(); showError("Error", e.message || "Something went wrong.", null); stopRun(); };
-  watchdog = setInterval(() => {
-    if(running && !askResolve && Date.now() - lastMsgAt > 8000) stopRun("Your program was quiet for a long time, so I stopped it. Maybe a loop never ends, or it needs an \"await wait()\" inside?");
-  }, 1000);
-  worker.postMessage({t:"run", code, me:me.id, backdrop:backdropName, mouse:{x:mouse.x, y:mouse.y}, keys:[...keysDown],
-    backdrops: Object.keys(BACKDROPS).map(k => [k, BACKDROPS[k].name]),
-    sprites: sprites.map(s => ({id:s.id, name:s.name, x:s.x, y:s.y, dir:s.dir, size:s.size, costume:s.costume, n:costumeCount(s),
-      visible:s.visible, say:null, color:0, ghost:0, pen:false, penColor:"#2b9348", penSize:3}))});
-}
-
-/* ---- Python runs with Skulpt on the page; stage commands call the same sprite engine as the blocks ---- */
-const PY_SPRITE = ["move","turn","turn_left","go_to","go_to_random","glide","point","change_x","change_y","set_x","set_y","bounce",
-  "get_x","get_y","get_direction","get_size","say","next_costume","costume","set_size","change_size","change_color","set_ghost",
-  "show","hide","touching","pen_down","pen_up","pen_color","pen_size","stamp"];
-const PY_GLOBAL = ["wait","backdrop","next_backdrop","play_sound","key_pressed","mouse_x","mouse_y","erase_all"];
-const PY_PRELUDE = "class Sprite:\n    def __init__(self, name):\n        self.name = name\n    def __repr__(self):\n        return 'Sprite(' + repr(self.name) + ')'\n"
-  + PY_SPRITE.map(o => "    def " + o + "(self, *a):\n        return _stage(self.name, '" + o + "', a)\n").join("")
-  + PY_SPRITE.concat(PY_GLOBAL).map(o => "def " + o + "(*a):\n    return _stage(None, '" + o + "', a)\n").join("")
-  + "def sprite(name):\n    _stage(name, 'check', ())\n    return Sprite(name)\n";
-const PEN_NAMES = {green:"#2b9348", red:"#e63946", blue:"#3a86ff", purple:"#9b5de5", orange:"#fb8500", yellow:"#ffd60a", black:"#222222", white:"#ffffff", pink:"#ff6fb5", rainbow:"rainbow"};
-function findSpriteByName(n){
-  const f = sprites.find(s => s.name.toLowerCase() === String(n).toLowerCase());
-  if(!f) throw new Error("There is no sprite called \"" + n + "\". Check the name under the stage.");
-  return f;
-}
-function bdKeyMain(n){
-  const l = String(n).toLowerCase();
-  const k = Object.keys(BACKDROPS).find(k => k === l || BACKDROPS[k].name.toLowerCase() === l);
-  if(!k) throw new Error("There is no backdrop called \"" + n + "\". Try one of these: " + Object.keys(BACKDROPS).map(k => BACKDROPS[k].name).join(", "));
-  return k;
-}
-const PY_OPS = {
-  move:(a,n)=>a.move(n), turn:(a,d)=>a.turn(d), turn_left:(a,d)=>a.turn(-(+d||0)), go_to:(a,x,y)=>a.goTo(x,y), go_to_random:a=>a.goRandom(),
-  glide:(a,s,x,y)=>a.glide(s,x,y), point:(a,d)=>a.pointIn(d), change_x:(a,n)=>a.changeX(n), change_y:(a,n)=>a.changeY(n),
-  set_x:(a,n)=>a.setX(n), set_y:(a,n)=>a.setY(n), bounce:a=>a.bounce(), get_x:a=>a.getX(), get_y:a=>a.getY(), get_direction:a=>a.getDir(),
-  get_size:a=>a.getSize(), say:(a,t,s)=> s == null ? a.say(t) : a.sayFor(t,s), next_costume:a=>a.nextCostume(), costume:(a,n)=>a.costume(n),
-  set_size:(a,n)=>a.setSize(n), change_size:(a,n)=>a.changeSize(n), change_color:(a,n)=>a.changeColor(n), set_ghost:(a,n)=>a.setGhost(n),
-  show:a=>a.show(), hide:a=>a.hide(),
-  touching:(a,t)=>{ const l = String(t).toLowerCase(); if(l === "edge") return a.touching("edge"); if(l.indexOf("mouse") === 0) return a.touching("mouse"); return a.touching(findSpriteByName(t).name); },
-  pen_down:a=>a.penDown(), pen_up:a=>a.penUp(), pen_color:(a,c)=>a.setPenColor(PEN_NAMES[String(c).toLowerCase()] || String(c)), pen_size:(a,n)=>a.setPenSize(n), stamp:a=>a.stamp(),
-  wait:(a,s)=>a.wait(s), backdrop:(a,n)=>a.backdrop(bdKeyMain(n)), next_backdrop:a=>a.nextBackdrop(),
-  play_sound:(a,n)=>a.playSound(String(n).toLowerCase().replace("ta-da","tada").replace("!","")),
-  key_pressed:(a,k)=>a.keyDown(String(k).toLowerCase().replace("arrow","").trim()), mouse_x:a=>a.mouseX(), mouse_y:a=>a.mouseY(), erase_all:a=>a.clearPen()
-};
-let pyApis = new Map();
-function setupPyStage(){
-  pyApis = new Map();
-  const apiFor = sp => { if(!pyApis.has(sp)) pyApis.set(sp, makeApi(sp)); return pyApis.get(sp); };
-  Sk.builtins._stage = new Sk.builtin.func(function(target, op, args){
-    const t = Sk.ffi.remapToJs(target), o = Sk.ffi.remapToJs(op), a = Sk.ffi.remapToJs(args) || [];
-    let r;
-    try{
-      if(o === "check"){ findSpriteByName(t); return Sk.builtin.none.none$; }
-      const sp = t == null ? sel() : findSpriteByName(t);
-      r = PY_OPS[o](apiFor(sp), ...a);
-    }catch(e){ if(e === STOP) throw e; throw new Sk.builtin.ValueError(e && e.message ? e.message : String(e)); }
-    if(r && typeof r.then === "function") return Sk.misceval.promiseToSuspension(r.then(v => Sk.ffi.remapToPy(v === undefined ? null : v)));
-    return Sk.ffi.remapToPy(r === undefined ? null : r);
-  });
-}
-function runPython(code){
-  clearErrLine();
-  if(!window.Sk){ showError("Error", "The Python engine didn't load. Try reloading the page.", null); return; }
-  if(!code.trim()){ outLine("Nothing to run yet! Type some Python first. Open 📖 Commands for ideas. 🙂", "s"); return; }
-  stopFlag = false; ensureAudio(); freshLooks(); runGen++;
-  const usesTurtle = /\b(import\s+turtle|from\s+turtle)\b/.test(code);
-  const tdiv = $("#turtle"); tdiv.innerHTML = ""; tdiv.hidden = !usesTurtle;
-  (Sk.TurtleGraphics || (Sk.TurtleGraphics = {})).target = "turtle";
-  Sk.TurtleGraphics.width = 400; Sk.TurtleGraphics.height = 400;
-  Sk.configure({
-    output: t => out(t),
-    read: x => { if(Sk.builtinFiles === undefined || Sk.builtinFiles.files[x] === undefined) throw "File not found: '" + x + "'"; return Sk.builtinFiles.files[x]; },
-    inputfun: q => new Promise(res => askUser(q, res)), inputfunTakesPrompt: true,
-    __future__: Sk.python3, execLimit: null, yieldLimit: 30, killableWhile: true, killableFor: true
-  });
-  setupPyStage();
-  setRunning(true); setStatus("Running… click the stage to use your keys.");
-  const stopper = {"*": () => { if(stopFlag) throw new Sk.builtin.KeyboardInterrupt("stopped"); }};
-  Sk.misceval.asyncToPromise(() => Sk.importMainWithBody("_sprout_stage", false, PY_PRELUDE, true), stopper)
-  .then(mod => {
-    const d = mod.$d || {};
-    Object.keys(d).forEach(k => { if(k.indexOf("__") !== 0) Sk.builtins[k] = d[k]; });
-    return Sk.misceval.asyncToPromise(() => Sk.importMainWithBody("<stdin>", false, code, true), stopper);
-  })
-  .then(() => { if(!stopFlag){ setStatus("Done! 🎉"); setRunning(false); saveProject(); } })
-  .catch(err => {
-    if(stopFlag || err === STOP) return;
-    let name = "Error", msg = String(err), line = null;
-    try{
-      if(err && err.tp$name){
-        name = err.tp$name;
-        msg = err.args && err.args.v && err.args.v.length ? String(Sk.ffi.remapToJs(err.args.v[0])) : "";
-        const tb = (err.traceback || []).filter(f => !f.filename || f.filename.indexOf("_sprout_stage") < 0);
-        if(tb.length) line = tb[0].lineno;
-      }
-    }catch(e){}
-    showError(name, msg, line, cmPy);
-    setRunning(false); saveProject();
-  });
-}
 
 /* =====================================================================
    SPROUT, THE AI BUDDY (ideas + hints, never writes code)
@@ -2855,7 +3575,7 @@ HOW TO HELP:
 - In Blocks mode, talk about blocks, sprites and drawers, not typed code. Every script must start with a yellow "when" block from Events (when ▶ Run is clicked, when this sprite is clicked, when a key is pressed, when I get a message). The drawers are: Events, Motion, Looks, Sound, Control, Sensing, Pen, Math, Text, Variables, My Blocks. Kids add sprites with "+ Add sprite": Choose from library (hundreds of characters, animals, food, vehicles, letters, numbers and shapes, with search), Surprise me (random), Paint your own (a drawing editor with brush, fill, shapes and several costumes), or Upload a picture. The 🖌 Paint button edits the picked sprite's costumes. The Backdrop tile under the stage has its own code too: it can switch or change backdrops, change color, play sounds, wait, and react to Run, clicks, keys and messages, but it has no Motion blocks because the backdrop cannot move. "Pick backdrop" chooses its picture. Stage x goes from -240 to 240, y from -180 to 180. Animation tip: "next costume" with a short "wait" inside "forever".
 - The site has 🛠️ Create, 🌍 Explore (play projects others shared) and 📁 My Stuff (saved projects in folders; needs an account). ⚙️ Settings holds a project's title, description, instructions, folder and comments on/off, and 🚀 Share puts it in Explore. Remind kids never to put personal info in projects or comments.
 - Kids may talk to you with a microphone, so their messages can have small speech-to-text mistakes. Guess kindly what they meant.
-- In Python and JavaScript modes there is a Stage too. Their code controls the sprite picked under the stage. Python stage commands look like move(10), turn(15), say("Hi", 2), wait(1), bounce(), next_costume(), key_pressed("right"), touching("edge"), backdrop("Space"), play_sound("pop"), pen_down(), and sprite("Robot") for another sprite. JavaScript uses the same names in camelCase (nextCostume, keyPressed, playSound, penDown) and needs "await" before wait(), glide() and say() with seconds. Animation loops need a wait inside so you can see the movement. A 📖 Commands button lists all commands. print() writes text under the stage; input() / await ask() asks a question. Python turtle drawing also works.
+- Blocks, Python and JavaScript are three views of the SAME code. Each sprite (and the Backdrop) has one program, picked under the stage. Typing in Python or JavaScript changes the blocks, and the other way round. Python looks like: @when_run, then def on_start():, then indented lines like move(10), say("Hi", 2), wait(1), while True:, for _ in range(10):, if key_pressed("space"):. JavaScript looks like: whenRun(async () => { move(10); await say("Hi", 2); }); Variables are made at the top (score = 0 / let score = 0;) and every variable starts at 0. Only commands that match a block work, so lists, classes, imports other than random/math, and turtle drawing are not available. A 📖 Commands button lists every command. When a line can't become blocks, the line is highlighted with a message; help them fix that line without writing it for them.
 
 STYLE: short (under 110 words), friendly, simple words, encouraging. One or two emoji are fine. Celebrate their tries.
 
@@ -2865,17 +3585,17 @@ function blocksContext(){
   saveWs();
   const parts = ["BACKDROP: " + BACKDROPS[backdropName].name, "SPRITES ON STAGE: " + sprites.map(s => s.name + (s.id === selectedId ? " (selected)" : "")).join(", ") + (selectedId === "stage" ? "\nThe kid is editing the BACKDROP's code right now." : "")];
   for(const sp of [stageObj].concat(sprites)){
-    let c = ""; try{ c = spriteCode(sp, PY).trim(); }catch(e){}
-    parts.push("SCRIPTS FOR " + sp.name + " (written as Python-like text; talk about blocks, not this text):\n" + (c || "(no scripts yet)"));
+    let c = ""; try{ c = CodeSync.print(sp.blocks || {}, "py", {name: sp.name}).text.split("\n").slice(1).join("\n").trim(); }catch(e){}
+    parts.push("CODE FOR " + sp.name + " (as Python; in Blocks mode talk about blocks):\n" + (c || "(no code yet)"));
   }
   return parts.join("\n\n").slice(0, 7000);
 }
 function buildPrompt(userText){
   const modeName = {blocks:"Blocks with sprites on a Stage", python:"Python", js:"JavaScript"}[mode];
   let codePart;
-  if(mode === "blocks") codePart = blocksContext();
-  else { const code = ((mode === "python" ? cmPy : cmJs) || {getValue:()=>""}).getValue().slice(0, 6000);
-    codePart = "THEIR CODE (line numbers added):\n" + (code.trim() ? code.split("\n").map((l,i) => (i+1) + " | " + l).join("\n") : "(empty)"); }
+  codePart = blocksContext();
+  if(mode !== "blocks"){ const code = ((mode === "python" ? cmPy : cmJs) || {getValue:()=>""}).getValue().slice(0, 5000);
+    codePart += "\n\nTHE " + langName().toUpperCase() + " THEY SEE FOR " + target().name + " RIGHT NOW (line numbers added):\n" + (code.trim() ? code.split("\n").map((l,i) => (i+1) + " | " + l).join("\n") : "(empty)"); }
   const ctxText = ["CURRENT MODE: " + modeName, codePart, "LAST ERROR: " + (lastError || "none"),
     "LAST OUTPUT (most recent lines):\n" + (lastOutput.slice(-12).join("").trim() || "(nothing yet)")].join("\n\n");
   const turns = chat.slice(-8).map(m => ({role:m.role, content:m.content}));
@@ -2949,7 +3669,7 @@ function canSave(){ return hasAccount() && current.own && current.pid; }
 function getProjectData(){
   saveWs();
   return {v:4, mode, backdrop:backdropName, stageBlocks:stageObj.blocks, selectedId,
-    py: cmPy ? cmPy.getValue() : "", js: cmJs ? cmJs.getValue() : "",
+    py: "", js: "",
     sprites: sprites.map(s => ({id:s.id, name:s.name, kind:s.kind, lib:s.lib, emoji:s.emoji, costume:s.costume, x:Math.round(s.x), y:Math.round(s.y),
       dir:s.dir, size:s.size, rot:s.rot, visible:s.visible, blocks:s.blocks, costumes: s.kind === "img" ? s.costumes : undefined}))};
 }
@@ -2964,12 +3684,14 @@ function applyProjectData(d){
     stageObj.blocks = d.stageBlocks || {};
     selectedId = (d.selectedId === "stage" || sprites.some(s => s.id === d.selectedId)) ? d.selectedId : sprites[0].id;
     pctx.clearRect(0, 0, 480, 360);
-    if(cmPy) cmPy.setValue(d.py || ""); if(cmJs) cmJs.setValue(d.js || "");
+    textDirty = false; textBad = null;
     if(ws) loadWs(target());
-    setMode(["blocks","python","js"].includes(d.mode) ? d.mode : "blocks");
+    setMode(["blocks","python","js"].includes(d.mode) ? d.mode : "blocks", true);
     renderSpriteList();
   } finally { suppressDirty--; }
   outEl.textContent = ""; lineCount = 0;
+  const legacy = [["Python", d.py], ["JavaScript", d.js]].filter(x => x[1] && x[1].trim());
+  legacy.forEach(([n, code]) => outLine("📝 This project has " + n + " typed in the old version of Code Sprout. Python and JavaScript now show your blocks instead, so here it is to copy:\n" + code, "s"));
 }
 function captureThumb(w, q){
   w = w || 200;
@@ -3476,5 +4198,6 @@ requestAnimationFrame(render);
 })();
 </script>
 
+<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('input,textarea,select').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
 </body>
 </html>
